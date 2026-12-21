@@ -239,6 +239,7 @@ impl App {
             jobs: self.jobs,
             any_host: self.any_host,
             fresh: self.fresh,
+            ..Config::default()
         };
         self.fresh = false; // "start over" applies to one run only
         self.saved = 0;
@@ -310,6 +311,21 @@ impl App {
                 self.failed += 1;
                 self.log_line(format!("failed {url}: {error}"));
             }
+            Update::Retrying {
+                url,
+                attempt,
+                max_attempts,
+                delay,
+                reason,
+            } => {
+                self.log_line(format!(
+                    "retrying {url} in {delay:.1?} (attempt {attempt}/{max_attempts}): {reason}"
+                ));
+            }
+            Update::Excluded { url, reason } => {
+                self.active.retain(|a| a.url != url);
+                self.log_line(format!("skipped {url}: {reason}"));
+            }
         }
     }
 
@@ -326,8 +342,8 @@ impl App {
                             "Paused. Press Start to resume where it stopped.".to_string()
                         }
                         Ok(s) => format!(
-                            "Finished: {} downloaded, {} failed, {} skipped.",
-                            s.downloaded, s.failed, s.skipped
+                            "Finished: {} downloaded, {} failed, {} skipped, {} excluded.",
+                            s.downloaded, s.failed, s.skipped, s.excluded
                         ),
                         Err(e) => format!("Error: {e}"),
                     };

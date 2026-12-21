@@ -19,6 +19,8 @@ async fn run_with<F: Future<Output = ()>>(
         jobs: 4,
         any_host: false,
         fresh: false,
+        respect_robots: false,
+        ..Config::default()
     };
     crawl_with_cancel(
         &reqwest::Client::new(),

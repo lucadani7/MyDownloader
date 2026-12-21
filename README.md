@@ -34,6 +34,12 @@ cargo run --release -- <URL> [options]
 | `-j, --jobs <N>` | `4` | Simultaneous downloads |
 | `--any-host` | off | Also follow links found on pages of other hosts |
 | `--fresh` | off | Ignore saved progress and start over |
+| `--retries <N>` | `3` | Retries for temporary errors (5xx, 429, dropped connection) |
+| `--delay-ms <MS>` | `0` | Minimum pause between two requests to the same host |
+| `--ignore-robots` | off | Do not read `robots.txt` |
+| `--include <REGEX>` | none | Only follow and download URLs that match (repeatable) |
+| `--exclude <REGEX>` | none | Skip URLs that match (repeatable) |
+| `--max-size <SIZE>` | none | Skip files larger than this, e.g. `500K`, `20M`, `1G` |
 
 Examples:
 
@@ -73,6 +79,28 @@ Enter a URL, pick the folder with **Browse**, choose depth and parallelism, then
 continues it. The app remembers its settings between launches (in the system config folder,
 as `MyDownloader/settings.json`).
 
+### Being polite to servers
+
+- **Retries.** A request that fails with `408`, `425`, `429`, `500`, `502`, `503`, `504` or a dropped
+  connection is repeated after 0.5 s, 1 s, 2 s... (up to `--retries` times, at most 30 s apart).
+  If the server sends `Retry-After`, that pause is used instead (also capped at 30 s). A retry after a
+  dropped connection continues from the bytes already received. `404`, `403` and the like are final.
+- **`robots.txt`.** Read once per site and honored: the group for `MyDownloader` wins over `*`,
+  the longest matching rule decides, `*` and `$` work in patterns, and `Crawl-delay` is respected
+  (up to 30 s). A missing file (4xx) means no restrictions; an unreadable one (5xx, network error)
+  forbids everything for that run. Forbidden URLs are reported as `skipped` and counted as *excluded*.
+- **Pacing.** `--delay-ms 500` keeps at least half a second between two requests to the same host,
+  however many downloads run in parallel.
+- **Filters.** Patterns are regular expressions tested against the whole URL. `--exclude` wins over
+  `--include`. The start URL is always fetched, and HTML pages are only expanded if they pass the
+  filters too, so a pattern like `--include '\.pdf$'` would not follow any page: use something like
+  `--include '(\.pdf|/)$'`. `--max-size` relies on the `Content-Length` the server announces.
+  Changing filters is not noticed by a saved crawl: use `--fresh` to apply new ones.
+
+```
+cargo run --release -- https://example.com/docs/ -d 2 --delay-ms 500 --exclude '/old/' --max-size 50M
+```
+
 ## How resuming works
 
 **Single file.** The download is written to `<name>.part`, and the server's `ETag` (or
@@ -106,6 +134,9 @@ It supports `Range`, `If-Range` and `416`, and can cut a connection in the middl
 src/download.rs   streaming download with resume
 src/crawler.rs    breadth-first, depth-limited crawler
 src/extract.rs    link extraction from HTML
+src/polite.rs     retry policy, Retry-After, per-host pacing
+src/robots.rs     robots.txt parsing and cache
+src/filters.rs    include/exclude patterns and size limit
 src/journal.rs    crawl journal
 src/events.rs     progress events (Reporter trait)
 src/main.rs       command-line front end
@@ -117,7 +148,8 @@ and the desktop app are thin front ends on top of it.
 
 ## Limitations
 
-- `robots.txt` is not read and requests are not rate-limited: be considerate with sites that are not yours.
+- Retries use plain exponential backoff, without random jitter.
+- The desktop app does not expose the politeness options yet (it uses the defaults: `robots.txt` honored, 3 retries, no delay).
 - Links created by JavaScript are not seen, and links inside the downloaded pages are not rewritten for offline browsing.
 - Two URLs that map to the same local file are downloaded once.
 

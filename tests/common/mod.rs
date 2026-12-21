@@ -5,6 +5,8 @@
 //!   - `If-Range: <etag>` -> if it does not match, ignore Range and send the full body (200)
 //!   - simulating a connection that dies mid-body (first response only)
 //!   - turning Range support off entirely
+//!   - failing the next N requests to a path with a status such as 503 (optionally with
+//!     a `Retry-After` header)
 //!
 //! Every request is recorded so tests can assert on the headers the client sent.
 #![allow(dead_code)]
@@ -21,6 +23,15 @@ pub struct RecordedRequest {
     pub path: String,
     pub range: Option<String>,
     pub if_range: Option<String>,
+    /// When the request arrived.
+    pub at: std::time::Instant,
+}
+
+/// A path that fails a number of times before it works.
+struct Failure {
+    remaining: u32,
+    status: &'static str,
+    retry_after: Option<u32>,
 }
 
 struct State {
@@ -31,6 +42,7 @@ struct State {
     requests: Vec<RecordedRequest>,
     /// Extra resources: path -> (content type, body). Always served with a plain 200.
     routes: HashMap<String, (String, Vec<u8>)>,
+    failures: HashMap<String, Failure>,
 }
 
 pub struct TestServer {
@@ -50,6 +62,7 @@ impl TestServer {
             interrupt_first_at: None,
             requests: Vec::new(),
             routes: HashMap::new(),
+            failures: HashMap::new(),
         }));
 
         let shared = state.clone();
@@ -82,6 +95,25 @@ impl TestServer {
             .unwrap()
             .routes
             .insert(path.to_string(), (content_type.to_string(), body));
+    }
+
+    /// The next `times` requests to `path` get `status` (for example `"503 Service Unavailable"`),
+    /// with a `Retry-After: <seconds>` header if given. After that the path works normally.
+    pub fn fail_next(
+        &self,
+        path: &str,
+        times: u32,
+        status: &'static str,
+        retry_after: Option<u32>,
+    ) {
+        self.state.lock().unwrap().failures.insert(
+            path.to_string(),
+            Failure {
+                remaining: times,
+                status,
+                retry_after,
+            },
+        );
     }
 
     pub fn set_support_range(&self, on: bool) {
@@ -120,6 +152,22 @@ fn parse_range_start(value: &str) -> Option<usize> {
 }
 
 fn build_response(st: &mut State, path: &str, range: Option<&str>, if_range: Option<&str>) -> Plan {
+    if let Some(failure) = st.failures.get_mut(path) {
+        if failure.remaining > 0 {
+            failure.remaining -= 1;
+            let mut headers = Vec::new();
+            if let Some(seconds) = failure.retry_after {
+                headers.push(("Retry-After".to_string(), seconds.to_string()));
+            }
+            return Plan {
+                status: failure.status,
+                headers,
+                body: vec![],
+                cut_after: None,
+            };
+        }
+    }
+
     if let Some((content_type, body)) = st.routes.get(path).cloned() {
         return Plan {
             status: "200 OK",
@@ -237,6 +285,7 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
             path: path.clone(),
             range: range.clone(),
             if_range: if_range.clone(),
+            at: std::time::Instant::now(),
         });
         build_response(&mut st, &path, range.as_deref(), if_range.as_deref())
     };

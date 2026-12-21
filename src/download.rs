@@ -6,12 +6,17 @@
 //!   - 206 Partial Content -> continue (append)
 //!   - 200 OK              -> file changed / server ignores Range -> start over
 //!   - 416                 -> .part is already complete -> finalize
+//!
+//! Temporary failures (5xx, 429, dropped connections) are retried with exponential backoff,
+//! honoring `Retry-After`; a retry after a dropped connection resumes from the bytes received.
 
 use crate::events::{NoReporter, Reporter, Update};
-use anyhow::{bail, Context, Result};
+use crate::polite::{describe, is_retryable_status, retry_after, Pacer, RetryPolicy, Transient};
+use anyhow::{bail, Result};
 use futures_util::StreamExt;
 use reqwest::header::{self, HeaderMap};
 use reqwest::{Client, StatusCode};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::fs::{self, OpenOptions};
@@ -94,27 +99,121 @@ fn validator(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// A download that was refused on purpose, for example because the file is larger than the
+/// size limit. Not a failure of the network or the server, and never retried.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Politeness settings for [`fetch_with`]. The default retries nothing, paces nothing and
+/// limits nothing.
+#[derive(Clone)]
+pub struct FetchOptions {
+    /// Retries for temporary failures (5xx, 429, dropped connections).
+    pub retry: RetryPolicy,
+    /// Spaces out requests to the same host.
+    pub pacer: Pacer,
+    /// Files announced as larger than this many bytes are refused.
+    pub max_size: Option<u64>,
+}
+
+impl Default for FetchOptions {
+    fn default() -> Self {
+        FetchOptions {
+            retry: RetryPolicy::none(),
+            pacer: Pacer::default(),
+            max_size: None,
+        }
+    }
+}
+
 /// Convenience wrapper: downloads `url` into `out_dir` without any progress output.
 pub async fn download(client: &Client, url: &Url, out_dir: &Path) -> Result<PathBuf> {
     Ok(fetch(client, url, out_dir, &NoReporter).await?.path)
 }
 
-/// Downloads `url` into `out_dir`, resuming a previous partial download if possible.
+/// Downloads `url` into `out_dir` with the default options (no retries).
 pub async fn fetch(
     client: &Client,
     url: &Url,
     out_dir: &Path,
     reporter: &dyn Reporter,
 ) -> Result<Fetched> {
+    fetch_with(client, url, out_dir, reporter, &FetchOptions::default()).await
+}
+
+/// Downloads `url` into `out_dir`, resuming a previous partial download if possible.
+///
+/// Temporary failures (see [`is_retryable_status`], dropped connections) are retried as
+/// `opts.retry` says. A retry after an interrupted body continues from the bytes already
+/// received. A file refused by the size limit fails with [`Refused`].
+pub async fn fetch_with(
+    client: &Client,
+    url: &Url,
+    out_dir: &Path,
+    reporter: &dyn Reporter,
+    opts: &FetchOptions,
+) -> Result<Fetched> {
     reporter.report(Update::Started { url: url.clone() });
     fs::create_dir_all(out_dir).await?;
 
+    let mut attempt = 1;
+    loop {
+        let err = match fetch_once(client, url, out_dir, reporter, opts).await {
+            Ok(fetched) => return Ok(fetched),
+            Err(err) => err,
+        };
+        let hint = err
+            .downcast_ref::<Transient>()
+            .map(|t| (t.retry_after, t.message.clone()));
+        let Some((server_delay, reason)) = hint else {
+            return Err(err);
+        };
+
+        if attempt >= opts.retry.max_attempts {
+            return Err(if attempt > 1 {
+                err.context(format!("giving up after {attempt} attempts"))
+            } else {
+                err
+            });
+        }
+        let delay = server_delay
+            .unwrap_or_else(|| opts.retry.backoff(attempt))
+            .min(opts.retry.max_delay);
+        reporter.report(Update::Retrying {
+            url: url.clone(),
+            attempt: attempt + 1,
+            max_attempts: opts.retry.max_attempts,
+            delay,
+            reason,
+        });
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    }
+}
+
+/// One try. Errors that may go away on their own are marked with [`Transient`].
+async fn fetch_once(
+    client: &Client,
+    url: &Url,
+    out_dir: &Path,
+    reporter: &dyn Reporter,
+    opts: &FetchOptions,
+) -> Result<Fetched> {
     let name = file_name_from_url(url);
     let final_path = out_dir.join(&name);
     let part_path = out_dir.join(format!("{name}.part"));
     let meta_path = out_dir.join(format!("{name}.part.meta"));
 
     // How many bytes we already have, and the validator saved earlier
+    // (read again on every attempt, so a retry continues where the last one stopped)
     let mut offset = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
     let saved_validator = fs::read_to_string(&meta_path).await.ok();
 
@@ -126,7 +225,19 @@ pub async fn fetch(
         }
     }
 
-    let resp = req.send().await.context("HTTP request failed")?;
+    opts.pacer.wait(url.host_str().unwrap_or_default()).await;
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) if e.is_builder() => {
+            return Err(anyhow::Error::new(e).context("invalid HTTP request"));
+        }
+        Err(e) => {
+            return Err(Transient::error(
+                format!("HTTP request failed: {}", describe(&e)),
+                None,
+            ));
+        }
+    };
     let status = resp.status();
     let final_url = resp.url().clone();
     let content_type = resp
@@ -146,6 +257,12 @@ pub async fn fetch(
         });
     }
     if !status.is_success() {
+        if is_retryable_status(status) {
+            return Err(Transient::error(
+                format!("server responded with {status}"),
+                retry_after(resp.headers()),
+            ));
+        }
         bail!("server responded with {status}");
     }
 
@@ -155,15 +272,22 @@ pub async fn fetch(
         offset = 0;
     }
 
+    // Total size = offset + remaining bytes (Content-Length covers only the rest on a 206)
+    let total = resp.content_length().map(|n| n + offset);
+    if let (Some(limit), Some(size)) = (opts.max_size, total) {
+        if size > limit {
+            return Err(anyhow::Error::new(Refused(format!(
+                "file is {size} bytes, over the limit of {limit}"
+            ))));
+        }
+    }
+
     // Save the validator for a possible later resume
     if let Some(v) = validator(resp.headers()) {
         fs::write(&meta_path, v).await?;
     } else {
         let _ = fs::remove_file(&meta_path).await;
     }
-
-    // Total size = offset + remaining bytes (Content-Length covers only the rest on a 206)
-    let total = resp.content_length().map(|n| n + offset);
 
     let mut file = if resuming {
         OpenOptions::new().append(true).open(&part_path).await?
@@ -184,9 +308,12 @@ pub async fn fetch(
         let chunk = match chunk {
             Ok(c) => c,
             Err(e) => {
-                // Persist what we already received so the next run can resume from here
+                // Persist what we already received so the next attempt can resume from here
                 file.flush().await?;
-                return Err(anyhow::Error::new(e).context("connection interrupted during download"));
+                return Err(Transient::error(
+                    format!("connection interrupted during download: {}", describe(&e)),
+                    None,
+                ));
             }
         };
         file.write_all(&chunk).await?;

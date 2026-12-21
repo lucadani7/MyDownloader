@@ -2,6 +2,7 @@
 //! front end (terminal, GUI, tests) decides how to show it.
 
 use std::path::PathBuf;
+use std::time::Duration;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -21,6 +22,17 @@ pub enum Update {
     Saved { url: Url, path: PathBuf },
     /// The URL could not be downloaded.
     Failed { url: Url, error: String },
+    /// A temporary failure: the download is tried again after `delay`.
+    Retrying {
+        url: Url,
+        /// Number of the coming attempt (2 = the first retry).
+        attempt: u32,
+        max_attempts: u32,
+        delay: Duration,
+        reason: String,
+    },
+    /// The URL was left out on purpose (filter, robots.txt, size limit). Not an error.
+    Excluded { url: Url, reason: String },
 }
 
 /// Receives updates from the engine. Called from many tasks at once, so it must be thread-safe

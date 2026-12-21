@@ -4,6 +4,8 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use mydownloader::crawler::{crawl, Config};
 use mydownloader::download::file_name_from_url;
 use mydownloader::events::{Reporter, Update};
+use mydownloader::filters::{parse_size, Filters};
+use mydownloader::polite::RetryPolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -36,6 +38,31 @@ struct Args {
     /// Ignore saved crawl state and start over
     #[arg(long)]
     fresh: bool,
+
+    /// How many times to retry a download that fails with a temporary error
+    /// (5xx, 429, dropped connection)
+    #[arg(long, default_value_t = 3)]
+    retries: u32,
+
+    /// Minimum pause between two requests to the same host, in milliseconds
+    #[arg(long, default_value_t = 0)]
+    delay_ms: u64,
+
+    /// Do not read robots.txt (only for sites you own or may crawl freely)
+    #[arg(long)]
+    ignore_robots: bool,
+
+    /// Only follow and download URLs matching this regular expression (repeatable)
+    #[arg(long)]
+    include: Vec<String>,
+
+    /// Skip URLs matching this regular expression (repeatable)
+    #[arg(long)]
+    exclude: Vec<String>,
+
+    /// Skip files larger than this, for example 500K, 20M or 1G
+    #[arg(long, value_parser = parse_size)]
+    max_size: Option<u64>,
 }
 
 /// Shows engine updates as progress bars plus one `saved ...` line per finished file.
@@ -99,6 +126,23 @@ impl Reporter for CliReporter {
                 self.remove_bar(&url);
                 self.multi.suspend(|| eprintln!("failed {url}: {error}"));
             }
+            Update::Retrying {
+                url,
+                attempt,
+                max_attempts,
+                delay,
+                reason,
+            } => {
+                self.multi.suspend(|| {
+                    eprintln!(
+                        "retrying {url} in {delay:.1?} (attempt {attempt}/{max_attempts}): {reason}"
+                    )
+                });
+            }
+            Update::Excluded { url, reason } => {
+                self.remove_bar(&url);
+                self.multi.suspend(|| println!("skipped {url}: {reason}"));
+            }
         }
     }
 }
@@ -112,19 +156,27 @@ async fn main() -> Result<()> {
         .connect_timeout(Duration::from_secs(15))
         .build()?;
 
+    let filters = Filters::new(&args.include, &args.exclude, args.max_size)?;
     let cfg = Config {
         max_depth: args.depth,
         out: args.out,
         jobs: args.jobs,
         any_host: args.any_host,
         fresh: args.fresh,
+        retry: RetryPolicy {
+            max_attempts: args.retries.saturating_add(1),
+            ..RetryPolicy::default()
+        },
+        delay: Duration::from_millis(args.delay_ms),
+        respect_robots: !args.ignore_robots,
+        filters,
     };
     let reporter = CliReporter::new();
 
     let summary = crawl(&client, args.url, &cfg, &reporter).await?;
     println!(
-        "{} downloaded, {} failed, {} skipped (finished in an earlier run)",
-        summary.downloaded, summary.failed, summary.skipped
+        "{} downloaded, {} failed, {} skipped (finished in an earlier run), {} excluded",
+        summary.downloaded, summary.failed, summary.skipped, summary.excluded
     );
     if summary.interrupted {
         println!("Interrupted. Run the same command again to resume.");

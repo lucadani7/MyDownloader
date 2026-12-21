@@ -6,4 +6,7 @@ pub mod crawler;
 pub mod download;
 pub mod events;
 pub mod extract;
+pub mod filters;
 pub mod journal;
+pub mod polite;
+pub mod robots;

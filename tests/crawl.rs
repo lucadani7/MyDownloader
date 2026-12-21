@@ -12,6 +12,8 @@ async fn run(server: &TestServer, depth: u32, out: &Path) -> Summary {
         jobs: 4,
         any_host: false,
         fresh: false,
+        respect_robots: false,
+        ..Config::default()
     };
     crawl_with_cancel(
         &reqwest::Client::new(),
@@ -127,6 +129,8 @@ async fn reports_started_progress_saved_and_failed_updates() {
         jobs: 4,
         any_host: false,
         fresh: false,
+        respect_robots: false,
+        ..Config::default()
     };
     let collect = Collect(Default::default());
 

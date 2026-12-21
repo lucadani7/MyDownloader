@@ -7,21 +7,31 @@
 //! Unless `any_host` is set, links are only *expanded* (parsed for further links) on the
 //! start host. Files linked from there are still downloaded, wherever they live.
 //!
+//! Politeness: robots.txt is honored (unless `respect_robots` is off), requests to one host
+//! can be spaced out (`delay`), temporary failures are retried (`retry`), and `filters`
+//! skip URLs by pattern or files by size. Skipped URLs are counted in `Summary::excluded`.
+//!
 //! Resuming: progress is recorded in a journal (`JOURNAL_FILE` inside the output directory).
 //! Running the same crawl again continues from it: finished URLs are skipped, unfinished and
 //! failed ones are fetched again (each file itself resumes via HTTP Range). The journal is
 //! deleted once a crawl finishes without failures.
 
-use crate::download::{fetch, file_name_from_url, sanitize_component, Fetched};
+use crate::download::{
+    fetch_with, file_name_from_url, sanitize_component, FetchOptions, Fetched, Refused,
+};
 use crate::events::{Reporter, Update};
 use crate::extract::extract_links;
+use crate::filters::Filters;
 use crate::journal::{self, Event, Journal};
+use crate::polite::{Pacer, RetryPolicy};
+use crate::robots::RobotsCache;
 use anyhow::Result;
 use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use url::Url;
 
 /// Name of the journal file, created inside `Config::out`.
@@ -38,6 +48,30 @@ pub struct Config {
     pub any_host: bool,
     /// Ignore a saved journal and start the crawl over.
     pub fresh: bool,
+    /// How temporary failures (5xx, 429, dropped connections) are retried.
+    pub retry: RetryPolicy,
+    /// Minimum time between two requests to the same host.
+    pub delay: Duration,
+    /// Read each site's robots.txt and skip what it forbids.
+    pub respect_robots: bool,
+    /// Which URLs and which file sizes are accepted.
+    pub filters: Filters,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            max_depth: 1,
+            out: PathBuf::from("downloads"),
+            jobs: 4,
+            any_host: false,
+            fresh: false,
+            retry: RetryPolicy::default(),
+            delay: Duration::ZERO,
+            respect_robots: true,
+            filters: Filters::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +82,8 @@ pub struct Summary {
     pub failed: usize,
     /// URLs skipped because an earlier run had already finished them.
     pub skipped: usize,
+    /// URLs left out on purpose: filters, robots.txt or the size limit.
+    pub excluded: usize,
     /// The run was cancelled (Ctrl+C) before the crawl finished.
     pub interrupted: bool,
 }
@@ -93,32 +129,59 @@ fn looks_like_html(fetched: &Fetched) -> bool {
     }
 }
 
+/// Everything a download task needs, bundled so it can be passed around by value.
+#[derive(Clone, Copy)]
+struct Ctx<'a> {
+    client: &'a Client,
+    cfg: &'a Config,
+    start_host: Option<&'a str>,
+    opts: &'a FetchOptions,
+    robots: &'a RobotsCache,
+    reporter: &'a dyn Reporter,
+}
+
+/// What became of one URL.
+enum Outcome {
+    /// Downloaded; the links found in it (empty unless it was an HTML page we expand).
+    Links(Vec<Url>),
+    /// Left out on purpose, for this reason.
+    Excluded(String),
+}
+
 /// Downloads one URL and, if it is an HTML page we should expand, returns its links.
-async fn process(
-    client: &Client,
-    url: &Url,
-    level: u32,
-    cfg: &Config,
-    start_host: Option<&str>,
-    reporter: &dyn Reporter,
-) -> Result<Vec<Url>> {
-    let dir = local_dir_for(url, &cfg.out);
-    let fetched = fetch(client, url, &dir, reporter).await?;
-    reporter.report(Update::Saved {
+async fn process(ctx: Ctx<'_>, url: &Url, level: u32) -> Result<Outcome> {
+    if ctx.cfg.respect_robots {
+        let rules = ctx.robots.rules_for(ctx.client, url, &ctx.opts.pacer).await;
+        if !rules.allows(url) {
+            return Ok(Outcome::Excluded("disallowed by robots.txt".to_string()));
+        }
+    }
+
+    let dir = local_dir_for(url, &ctx.cfg.out);
+    let fetched = match fetch_with(ctx.client, url, &dir, ctx.reporter, ctx.opts).await {
+        Ok(fetched) => fetched,
+        Err(err) => {
+            if let Some(refused) = err.downcast_ref::<Refused>() {
+                return Ok(Outcome::Excluded(refused.0.clone()));
+            }
+            return Err(err);
+        }
+    };
+    ctx.reporter.report(Update::Saved {
         url: url.clone(),
         path: fetched.path.clone(),
     });
 
-    let expand = level < cfg.max_depth
-        && (cfg.any_host || url.host_str() == start_host)
+    let expand = level < ctx.cfg.max_depth
+        && (ctx.cfg.any_host || url.host_str() == ctx.start_host)
         && looks_like_html(&fetched);
     if !expand {
-        return Ok(Vec::new());
+        return Ok(Outcome::Links(Vec::new()));
     }
 
     let bytes = tokio::fs::read(&fetched.path).await?;
     let text = String::from_utf8_lossy(&bytes);
-    Ok(extract_links(&fetched.final_url, &text))
+    Ok(Outcome::Links(extract_links(&fetched.final_url, &text)))
 }
 
 /// Crawls until done or until Ctrl+C is pressed.
@@ -205,6 +268,21 @@ where
 
     tokio::pin!(cancel);
 
+    let opts = FetchOptions {
+        retry: cfg.retry.clone(),
+        pacer: Pacer::new(cfg.delay),
+        max_size: cfg.filters.max_size,
+    };
+    let robots = RobotsCache::default();
+    let ctx = Ctx {
+        client,
+        cfg,
+        start_host: start_host.as_deref(),
+        opts: &opts,
+        robots: &robots,
+        reporter,
+    };
+
     'levels: for level in 0..=cfg.max_depth {
         let current = by_level.remove(&level).unwrap_or_default();
         if current.is_empty() {
@@ -215,14 +293,9 @@ where
         // each result is journaled the moment it arrives.
         let mut results = Box::pin(
             stream::iter(current)
-                .map(|url| {
-                    let start_host = start_host.clone();
-                    async move {
-                        let res =
-                            process(client, &url, level, cfg, start_host.as_deref(), reporter)
-                                .await;
-                        (url, res)
-                    }
+                .map(|url| async move {
+                    let res = process(ctx, &url, level).await;
+                    (url, res)
                 })
                 .buffer_unordered(cfg.jobs.max(1)),
         );
@@ -243,20 +316,32 @@ where
             let Some((url, res)) = item else { break };
 
             match res {
-                Ok(links) => {
+                Ok(Outcome::Links(links)) => {
                     // Journal the discovered links first, then mark this URL as done
                     for link in links {
                         let link = normalize(link);
-                        if visited.insert(local_path_for(&link, &cfg.out)) {
-                            journal.append(&Event::Queued {
-                                url: link.clone(),
-                                level: level + 1,
-                            })?;
-                            by_level.entry(level + 1).or_default().push(link);
+                        if !visited.insert(local_path_for(&link, &cfg.out)) {
+                            continue;
                         }
+                        if let Err(reason) = cfg.filters.check(&link) {
+                            summary.excluded += 1;
+                            reporter.report(Update::Excluded { url: link, reason });
+                            continue;
+                        }
+                        journal.append(&Event::Queued {
+                            url: link.clone(),
+                            level: level + 1,
+                        })?;
+                        by_level.entry(level + 1).or_default().push(link);
                     }
                     journal.append(&Event::Done { url })?;
                     summary.downloaded += 1;
+                }
+                Ok(Outcome::Excluded(reason)) => {
+                    // Decided on purpose, so it is not retried when the crawl is resumed
+                    journal.append(&Event::Done { url: url.clone() })?;
+                    summary.excluded += 1;
+                    reporter.report(Update::Excluded { url, reason });
                 }
                 Err(e) => {
                     summary.failed += 1;
