@@ -76,7 +76,10 @@ cargo run --release --features gui --bin mydownloader-gui
 
 Enter a URL, pick the folder with **Browse**, choose depth and parallelism, then press
 **Start / Resume**. **Pause** stops the crawl; **Start / Resume** on the same URL and folder
-continues it. The app remembers its settings between launches (in the system config folder,
+continues it. Under **Politeness and filters** you can set the number of retries, a pause between requests,
+whether `robots.txt` is honored, include/exclude patterns (one regular expression per line) and a
+largest file size such as `20M`; they work as described in [Being polite to servers](#being-polite-to-servers).
+The app remembers its settings between launches (in the system config folder,
 as `MyDownloader/settings.json`).
 
 ### Being polite to servers
@@ -149,7 +152,6 @@ and the desktop app are thin front ends on top of it.
 ## Limitations
 
 - Retries use plain exponential backoff, without random jitter.
-- The desktop app does not expose the politeness options yet (it uses the defaults: `robots.txt` honored, 3 retries, no delay).
 - Links created by JavaScript are not seen, and links inside the downloaded pages are not rewritten for offline browsing.
 - Two URLs that map to the same local file are downloaded once.
 

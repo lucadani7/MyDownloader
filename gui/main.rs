@@ -9,6 +9,8 @@ use eframe::egui;
 use mydownloader::crawler::{crawl_with_cancel, Config, Summary};
 use mydownloader::download::file_name_from_url;
 use mydownloader::events::{Reporter, Update};
+use mydownloader::filters::{parse_size, Filters};
+use mydownloader::polite::RetryPolicy;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -60,6 +62,14 @@ struct App {
     jobs: usize,
     any_host: bool,
     fresh: bool,
+    retries: u32,
+    delay_ms: u64,
+    respect_robots: bool,
+    /// One regular expression per line.
+    include: String,
+    exclude: String,
+    /// For example `20M`; empty means no limit.
+    max_size: String,
     // run state
     state: RunState,
     tx: Sender<Msg>,
@@ -96,6 +106,12 @@ struct Settings {
     depth: u32,
     jobs: usize,
     any_host: bool,
+    retries: u32,
+    delay_ms: u64,
+    respect_robots: bool,
+    include: String,
+    exclude: String,
+    max_size: String,
 }
 
 impl Default for Settings {
@@ -106,6 +122,12 @@ impl Default for Settings {
             depth: 1,
             jobs: 4,
             any_host: false,
+            retries: 3,
+            delay_ms: 0,
+            respect_robots: true,
+            include: String::new(),
+            exclude: String::new(),
+            max_size: String::new(),
         }
     }
 }
@@ -133,6 +155,8 @@ fn load_settings() -> Settings {
     // keep whatever was in the file within what the UI allows
     settings.depth = settings.depth.min(10);
     settings.jobs = settings.jobs.clamp(1, 16);
+    settings.retries = settings.retries.min(10);
+    settings.delay_ms = settings.delay_ms.min(60_000);
     if settings.out.trim().is_empty() {
         settings.out = default_out_dir();
     }
@@ -148,6 +172,15 @@ fn save_settings(settings: &Settings) {
     if let Ok(text) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(path, text);
     }
+}
+
+/// The non-empty lines of a text box, trimmed: one pattern each.
+fn pattern_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn human(bytes: u64) -> String {
@@ -193,6 +226,12 @@ impl App {
             jobs: settings.jobs,
             any_host: settings.any_host,
             fresh: false,
+            retries: settings.retries,
+            delay_ms: settings.delay_ms,
+            respect_robots: settings.respect_robots,
+            include: settings.include.clone(),
+            exclude: settings.exclude.clone(),
+            max_size: settings.max_size.clone(),
             state: RunState::Idle,
             tx,
             rx,
@@ -214,6 +253,12 @@ impl App {
             depth: self.depth,
             jobs: self.jobs,
             any_host: self.any_host,
+            retries: self.retries,
+            delay_ms: self.delay_ms,
+            respect_robots: self.respect_robots,
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            max_size: self.max_size.clone(),
         }
     }
 
@@ -233,13 +278,40 @@ impl App {
                 return;
             }
         };
+        let max_size = match self.max_size.trim() {
+            "" => None,
+            text => match parse_size(text) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            },
+        };
+        let filters = match Filters::new(
+            &pattern_lines(&self.include),
+            &pattern_lines(&self.exclude),
+            max_size,
+        ) {
+            Ok(filters) => filters,
+            Err(e) => {
+                self.status = format!("{e:#}");
+                return;
+            }
+        };
         let cfg = Config {
             max_depth: self.depth,
             out: PathBuf::from(self.out.trim()),
             jobs: self.jobs,
             any_host: self.any_host,
             fresh: self.fresh,
-            ..Config::default()
+            retry: RetryPolicy {
+                max_attempts: self.retries.saturating_add(1),
+                ..RetryPolicy::default()
+            },
+            delay: Duration::from_millis(self.delay_ms),
+            respect_robots: self.respect_robots,
+            filters,
         };
         self.fresh = false; // "start over" applies to one run only
         self.saved = 0;
@@ -387,6 +459,41 @@ impl App {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.any_host, "Follow links found on other sites");
                 ui.checkbox(&mut self.fresh, "Start over (ignore saved progress)");
+            });
+            ui.collapsing("Politeness and filters", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Retries");
+                    ui.add(egui::DragValue::new(&mut self.retries).range(0..=10));
+                    ui.label("Pause between requests (ms)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.delay_ms)
+                            .range(0..=60_000)
+                            .speed(10.0),
+                    );
+                    ui.label("Largest file");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.max_size)
+                            .hint_text("e.g. 20M")
+                            .desired_width(70.0),
+                    );
+                });
+                ui.checkbox(&mut self.respect_robots, "Respect robots.txt")
+                    .on_hover_text("Skip what the site's robots.txt asks crawlers to leave alone");
+                ui.label("Only URLs matching (regular expressions, one per line)");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.include)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label("Skip URLs matching (regular expressions, one per line)");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.exclude)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.weak(
+                    "A saved crawl keeps its old filters: tick \"Start over\" to apply new ones.",
+                );
             });
         });
 
