@@ -5,6 +5,8 @@
 //! through a channel. "Pause" cancels the crawl; "Start" on the same URL resumes it from
 //! the journal, so closing the window mid-download is safe too.
 
+mod icon;
+
 use eframe::egui;
 use mydownloader::crawler::{crawl_with_cancel, Config, Summary};
 use mydownloader::download::file_name_from_url;
@@ -655,6 +657,7 @@ impl eframe::App for App {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(std::sync::Arc::new(icon::icon_data()))
             .with_inner_size([780.0, 580.0])
             .with_min_inner_size([560.0, 400.0]),
         ..Default::default()
