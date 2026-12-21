@@ -9,8 +9,10 @@
 //! Both must behave the same for everything the downloader relies on; the integration tests
 //! run against either one (`MYDOWNLOADER_ENGINE=native cargo test`).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -95,10 +97,55 @@ impl From<native::Error> for Error {
     }
 }
 
+/// What the native engine and its `reqwest` safety net share.
+#[derive(Default)]
+pub struct Shared {
+    /// Sites (host:port) the native client could not handle: `reqwest` serves them from now on.
+    fallback_hosts: Mutex<HashSet<String>>,
+    /// Messages for the user, not yet shown.
+    notes: Mutex<Vec<String>>,
+}
+
+impl Shared {
+    fn uses_fallback(&self, site: &str) -> bool {
+        self.fallback_hosts.lock().unwrap().contains(site)
+    }
+
+    /// Remembers that `site` goes to `reqwest` from now on. The user is told once per site.
+    fn fall_back(&self, site: &str, reason: &str) {
+        if self.fallback_hosts.lock().unwrap().insert(site.to_string()) {
+            self.notes.lock().unwrap().push(format!(
+                "the built-in HTTP client could not handle {site} ({reason}); \
+                 using reqwest for this site from now on"
+            ));
+        }
+    }
+}
+
+/// `host:port` of a URL, the unit the fallback works on.
+fn site_of(url: &Url) -> String {
+    format!(
+        "{}:{}",
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or(0)
+    )
+}
+
+/// The native client, with `reqwest` behind it for what it cannot do.
+#[derive(Clone)]
+pub struct NativeWithFallback {
+    native: native::Client,
+    fallback: reqwest::Client,
+    shared: Arc<Shared>,
+}
+
 #[derive(Clone)]
 pub enum Client {
     Reqwest(reqwest::Client),
-    Native(native::Client),
+    /// Our own client. If a server answers in a way it rejects (a protocol error or a TLS
+    /// failure, not a network failure), the request is repeated with `reqwest`, the site is
+    /// remembered, and the user gets a notice (see [`Client::take_notices`]).
+    Native(NativeWithFallback),
 }
 
 impl Default for Client {
@@ -114,19 +161,20 @@ impl Client {
         user_agent: &str,
         connect_timeout: Duration,
     ) -> anyhow::Result<Self> {
+        let reqwest = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(connect_timeout)
+            .build()?;
         Ok(match engine {
-            Engine::Reqwest => Client::Reqwest(
-                reqwest::Client::builder()
+            Engine::Reqwest => Client::Reqwest(reqwest),
+            Engine::Native => Client::Native(NativeWithFallback {
+                native: native::Client::builder()
                     .user_agent(user_agent)
                     .connect_timeout(connect_timeout)
                     .build()?,
-            ),
-            Engine::Native => Client::Native(
-                native::Client::builder()
-                    .user_agent(user_agent)
-                    .connect_timeout(connect_timeout)
-                    .build()?,
-            ),
+                fallback: reqwest,
+                shared: Arc::new(Shared::default()),
+            }),
         })
     }
 
@@ -137,75 +185,147 @@ impl Client {
         }
     }
 
-    pub fn get(&self, url: Url) -> RequestBuilder {
+    /// Messages the user should see (for example "switched to reqwest for this site"),
+    /// oldest first. Each message is returned once.
+    pub fn take_notices(&self) -> Vec<String> {
         match self {
-            Client::Reqwest(c) => RequestBuilder::Reqwest(c.get(url)),
-            Client::Native(c) => RequestBuilder::Native(c.get(url)),
+            Client::Reqwest(_) => Vec::new(),
+            Client::Native(n) => std::mem::take(&mut *n.shared.notes.lock().unwrap()),
         }
     }
 
-    pub fn head(&self, url: Url) -> RequestBuilder {
+    /// Sites (`host:port`) that `reqwest` serves because the native client could not.
+    pub fn fallback_sites(&self) -> Vec<String> {
         match self {
-            Client::Reqwest(c) => RequestBuilder::Reqwest(c.head(url)),
-            Client::Native(c) => RequestBuilder::Native(c.head(url)),
+            Client::Reqwest(_) => Vec::new(),
+            Client::Native(n) => {
+                let mut sites: Vec<_> = n
+                    .shared
+                    .fallback_hosts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .collect();
+                sites.sort();
+                sites
+            }
+        }
+    }
+
+    pub fn get(&self, url: Url) -> RequestBuilder {
+        self.request(url, |c, u| c.get(u), |c, u| c.get(u))
+    }
+
+    pub fn head(&self, url: Url) -> RequestBuilder {
+        self.request(url, |c, u| c.head(u), |c, u| c.head(u))
+    }
+
+    fn request(
+        &self,
+        url: Url,
+        native: impl Fn(&native::Client, Url) -> native::RequestBuilder,
+        reqwest: impl Fn(&reqwest::Client, Url) -> reqwest::RequestBuilder,
+    ) -> RequestBuilder {
+        match self {
+            Client::Reqwest(c) => RequestBuilder::Reqwest(Box::new(reqwest(c, url))),
+            Client::Native(n) => {
+                let site = site_of(&url);
+                if n.shared.uses_fallback(&site) {
+                    return RequestBuilder::Reqwest(Box::new(reqwest(&n.fallback, url)));
+                }
+                RequestBuilder::Native(Box::new(NativeRequest {
+                    native: native(&n.native, url.clone()),
+                    fallback: reqwest(&n.fallback, url),
+                    shared: n.shared.clone(),
+                    site,
+                }))
+            }
         }
     }
 }
 
+pub struct NativeRequest {
+    native: native::RequestBuilder,
+    fallback: reqwest::RequestBuilder,
+    shared: Arc<Shared>,
+    site: String,
+}
+
 pub enum RequestBuilder {
-    Reqwest(reqwest::RequestBuilder),
-    Native(native::RequestBuilder),
+    Reqwest(Box<reqwest::RequestBuilder>),
+    Native(Box<NativeRequest>),
 }
 
 impl RequestBuilder {
     pub fn header(self, name: HeaderName, value: impl ToString) -> Self {
+        let value = value.to_string();
         match self {
-            RequestBuilder::Reqwest(b) => {
-                RequestBuilder::Reqwest(b.header(name, value.to_string()))
+            RequestBuilder::Reqwest(b) => RequestBuilder::Reqwest(Box::new(b.header(name, value))),
+            RequestBuilder::Native(r) => {
+                let NativeRequest {
+                    native,
+                    fallback,
+                    shared,
+                    site,
+                } = *r;
+                RequestBuilder::Native(Box::new(NativeRequest {
+                    native: native.header(name.clone(), &value),
+                    fallback: fallback.header(name, value),
+                    shared,
+                    site,
+                }))
             }
-            RequestBuilder::Native(b) => RequestBuilder::Native(b.header(name, value)),
         }
     }
 
     pub async fn send(self) -> Result<Response, Error> {
-        Ok(match self {
-            RequestBuilder::Reqwest(b) => Response::Reqwest(b.send().await?),
-            RequestBuilder::Native(b) => Response::Native(Box::new(b.send().await?)),
-        })
+        match self {
+            RequestBuilder::Reqwest(b) => Ok(Response::Reqwest(b.send().await?)),
+            RequestBuilder::Native(r) => match r.native.send().await {
+                Ok(resp) => Ok(Response::Native(Box::new(resp), r.shared)),
+                Err(e) if e.fallback_worthy() => {
+                    // not a network problem: another client may still understand this server
+                    r.shared.fall_back(&r.site, &e.to_string());
+                    Ok(Response::Reqwest(r.fallback.send().await?))
+                }
+                Err(e) => Err(e.into()),
+            },
+        }
     }
 }
 
 pub enum Response {
     Reqwest(reqwest::Response),
-    Native(Box<native::Response>),
+    Native(Box<native::Response>, Arc<Shared>),
 }
 
 impl Response {
     pub fn status(&self) -> StatusCode {
         match self {
             Response::Reqwest(r) => r.status(),
-            Response::Native(r) => r.status(),
+            Response::Native(r, _) => r.status(),
         }
     }
 
     pub fn url(&self) -> &Url {
         match self {
             Response::Reqwest(r) => r.url(),
-            Response::Native(r) => r.url(),
+            Response::Native(r, _) => r.url(),
         }
     }
 
     pub fn headers(&self) -> &HeaderMap {
         match self {
             Response::Reqwest(r) => r.headers(),
-            Response::Native(r) => r.headers(),
+            Response::Native(r, _) => r.headers(),
         }
     }
 
     pub fn content_length(&self) -> Option<u64> {
         match self {
             Response::Reqwest(r) => r.content_length(),
-            Response::Native(r) => r.content_length(),
+            Response::Native(r, _) => r.content_length(),
         }
     }
 
@@ -228,7 +348,22 @@ impl Response {
     pub fn bytes_stream(self) -> BoxStream<'static, Result<Bytes, Error>> {
         match self {
             Response::Reqwest(r) => r.bytes_stream().map(|c| c.map_err(Error::from)).boxed(),
-            Response::Native(r) => r.bytes_stream().map(|c| c.map_err(Error::from)).boxed(),
+            Response::Native(r, shared) => {
+                let site = site_of(r.url());
+                r.bytes_stream()
+                    .map(move |chunk| {
+                        chunk.map_err(|e| {
+                            // The server sent a body this client rejects. This download is
+                            // lost (it is retried), but the next request to the site goes to
+                            // reqwest.
+                            if e.fallback_worthy() {
+                                shared.fall_back(&site, &e.to_string());
+                            }
+                            Error::from(e)
+                        })
+                    })
+                    .boxed()
+            }
         }
     }
 }

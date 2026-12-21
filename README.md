@@ -143,6 +143,11 @@ Everything above the network goes through `src/http.rs`, which is one client typ
 mydownloader --engine native https://example.com/file.bin
 ```
 
+If a server answers in a way the native client rejects (a header line over 16 KiB, a chunk size
+written oddly, a TLS failure), the request is repeated with `reqwest`, that site is served by
+`reqwest` from then on, and the user sees a note (`note: ...` on the command line, `Note: ...` in the
+GUI log). Network failures and timeouts do not trigger this.
+
 In the desktop app it is the checkbox "Use the built-in HTTP client" under *Speed, politeness and filters*.
 
 The whole test suite runs against either engine:
@@ -210,7 +215,7 @@ and the desktop app are thin front ends on top of it.
 - The speed limit counts the bytes of the downloaded files; HTTP headers and `HEAD` or `robots.txt` requests are not counted.
 - Links created by JavaScript are not seen, and links inside the downloaded pages are not rewritten for offline browsing.
 - Two URLs that map to the same local file are downloaded once.
-- The `native` engine speaks HTTP/1.1 only and ignores `HTTPS_PROXY`; behind a proxy use the default engine.
+- The `native` engine speaks HTTP/1.1 only and ignores `HTTPS_PROXY`; behind a proxy use the default engine (a connection that fails because of the proxy is a network failure, so it does not fall back).
 
 ## License
 

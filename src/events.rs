@@ -33,6 +33,9 @@ pub enum Update {
     },
     /// The URL was left out on purpose (filter, robots.txt, size limit). Not an error.
     Excluded { url: Url, reason: String },
+    /// Something the user should know that does not belong to one URL (for example: the
+    /// built-in HTTP client gave up on a server and `reqwest` took over).
+    Notice { text: String },
 }
 
 /// Receives updates from the engine. Called from many tasks at once, so it must be thread-safe

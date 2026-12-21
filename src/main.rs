@@ -156,6 +156,9 @@ impl Reporter for CliReporter {
                 self.remove_bar(&url);
                 self.multi.suspend(|| println!("skipped {url}: {reason}"));
             }
+            Update::Notice { text } => {
+                self.multi.suspend(|| eprintln!("note: {text}"));
+            }
         }
     }
 }

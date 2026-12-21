@@ -67,6 +67,8 @@ pub enum Error {
     Io(io::Error),
     /// The server sent something that is not valid HTTP/1.x.
     Protocol(String),
+    /// The TLS handshake failed (untrusted certificate, no common protocol version, ...).
+    Tls(io::Error),
     /// Nothing happened for too long ("connect", "read", "write").
     Timeout(&'static str),
     /// The connection was closed before the server sent a single byte of response.
@@ -77,6 +79,13 @@ pub enum Error {
 impl Error {
     pub fn is_builder(&self) -> bool {
         matches!(self, Error::Builder(_))
+    }
+
+    /// Errors where another HTTP client might still succeed: the server answers in a way
+    /// this small client does not accept (or does not understand), but that is not
+    /// necessarily wrong. Network failures and timeouts are not in this group.
+    pub fn fallback_worthy(&self) -> bool {
+        matches!(self, Error::Protocol(_) | Error::Tls(_))
     }
 
     /// A connection that sat in the pool can be closed by the server at any moment; these
@@ -102,6 +111,7 @@ impl fmt::Display for Error {
             Error::Builder(m) => write!(f, "invalid request: {m}"),
             Error::Io(e) => write!(f, "network error: {e}"),
             Error::Protocol(m) => write!(f, "invalid HTTP response: {m}"),
+            Error::Tls(e) => write!(f, "TLS error: {e}"),
             Error::Timeout(what) => write!(f, "timed out ({what})"),
             Error::Closed => write!(f, "connection closed before a response was received"),
             Error::TooManyRedirects => write!(f, "too many redirects"),
@@ -112,7 +122,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(e) => Some(e),
+            Error::Io(e) | Error::Tls(e) => Some(e),
             _ => None,
         }
     }
@@ -458,7 +468,10 @@ impl Client {
                 Some(Host::Ipv6(a)) => ServerName::IpAddress(IpAddr::V6(a).into()),
                 None => return Err(Error::Builder("URL has no host".into())),
             };
-            let tls = with_timeout(t, "TLS handshake", self.inner.tls.connect(name, tcp)).await?;
+            let tls = with_timeout(t, "TLS handshake", async {
+                self.inner.tls.connect(name, tcp).await.map_err(Error::Tls)
+            })
+            .await?;
             Box::new(tls)
         } else {
             Box::new(tcp)

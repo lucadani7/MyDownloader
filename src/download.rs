@@ -182,10 +182,17 @@ pub async fn fetch_with(
 
     let mut attempt = 1;
     loop {
-        let err = match fetch_once(client, url, out_dir, reporter, opts).await {
+        let result = fetch_once(client, url, out_dir, reporter, opts).await;
+        let switched = announce_notices(client, reporter);
+        let err = match result {
             Ok(fetched) => return Ok(fetched),
             Err(err) => err,
         };
+        // The built-in client just gave up on this site and reqwest has taken over: try
+        // again right away; this does not use up one of the attempts
+        if switched {
+            continue;
+        }
         let hint = err
             .downcast_ref::<Transient>()
             .map(|t| (t.retry_after, t.message.clone()));
@@ -213,6 +220,16 @@ pub async fn fetch_with(
         tokio::time::sleep(delay).await;
         attempt += 1;
     }
+}
+
+/// Passes the client's notices on to the user. True if there was one.
+fn announce_notices(client: &Client, reporter: &dyn Reporter) -> bool {
+    let notices = client.take_notices();
+    let any = !notices.is_empty();
+    for text in notices {
+        reporter.report(Update::Notice { text });
+    }
+    any
 }
 
 /// One try. Errors that may go away on their own are marked with [`Transient`].

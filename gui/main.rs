@@ -436,6 +436,9 @@ impl App {
                 self.active.retain(|a| a.url != url);
                 self.log_line(format!("skipped {url}: {reason}"));
             }
+            Update::Notice { text } => {
+                self.log_line(format!("Note: {text}"));
+            }
         }
     }
 

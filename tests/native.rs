@@ -613,7 +613,7 @@ mod tls {
         let err = outcome
             .err()
             .expect("a self-signed certificate must not be accepted");
-        assert!(matches!(err, Error::Io(_)), "{err}");
+        assert!(matches!(err, Error::Tls(_)), "{err}");
         assert!(
             err.to_string().to_lowercase().contains("certificate"),
             "{err}"
@@ -769,4 +769,162 @@ fn the_engine_variable_selects_the_engine_of_the_other_test_suites() {
         .and_then(|v| v.parse::<Engine>().ok())
         .unwrap_or_default();
     assert_eq!(common::client().engine(), wanted);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fallback to reqwest
+// ---------------------------------------------------------------------------------------------
+
+mod fallback {
+    use super::*;
+    use mydownloader::download::{fetch_with, FetchOptions};
+    use mydownloader::events::{Reporter, Update};
+    use mydownloader::polite::RetryPolicy;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Notices(Mutex<Vec<String>>);
+
+    impl Reporter for Notices {
+        fn report(&self, update: Update) {
+            if let Update::Notice { text } = update {
+                self.0.lock().unwrap().push(text);
+            }
+        }
+    }
+
+    fn native_client() -> AnyClient {
+        AnyClient::new(Engine::Native, "fallback-tests", Duration::from_secs(15)).unwrap()
+    }
+
+    /// A header line longer than the 16 KiB the built-in client accepts (think of a huge
+    /// cookie). Servers do send these, and reqwest copes with them.
+    fn response_with_huge_header(body: &[u8]) -> Vec<u8> {
+        let big = "a".repeat(20_000);
+        with_length("200 OK", &format!("X-Huge: {big}\r\n"), body)
+    }
+
+    /// A chunk size written with 20 hex digits (leading zeros). Legal, but nobody writes it
+    /// this way, and the built-in client refuses sizes longer than 16 digits.
+    fn response_with_padded_chunk_size(body: &[u8]) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        out.extend_from_slice(format!("{:020x}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n0\r\n\r\n");
+        out
+    }
+
+    #[tokio::test]
+    async fn a_response_the_native_client_rejects_is_served_by_reqwest_and_announced() {
+        let body = make_body(5_000);
+        let server = TestServer::start(vec![], "\"x\"").await;
+        server.add_raw("/huge.bin", response_with_huge_header(&body));
+        server.add_raw("/huge2.bin", response_with_huge_header(&body));
+        server.add_raw("/ok.bin", with_length("200 OK", "", &body));
+        let client = native_client();
+        let notices = Notices::default();
+        let dir = tempfile::tempdir().unwrap();
+        let opts = FetchOptions::default();
+
+        // the native client alone says no
+        let alone = Client::new()
+            .unwrap()
+            .get(server.url("/huge.bin"))
+            .send()
+            .await;
+        assert!(matches!(alone, Err(Error::Protocol(_))));
+
+        let fetched = fetch_with(
+            &client,
+            &server.url("/huge.bin"),
+            dir.path(),
+            &notices,
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&fetched.path).unwrap(), body);
+        {
+            let seen = notices.0.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(seen[0].contains("reqwest"), "{}", seen[0]);
+            assert!(seen[0].contains(&format!("127.0.0.1:{}", server.url("/").port().unwrap())));
+        }
+        assert_eq!(client.fallback_sites().len(), 1);
+
+        // the site is remembered: no new notice, and the file arrives the same way
+        let again = fetch_with(
+            &client,
+            &server.url("/huge2.bin"),
+            dir.path(),
+            &notices,
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&again.path).unwrap(), body);
+        assert_eq!(notices.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_the_native_client_rejects_switches_to_reqwest_without_using_an_attempt() {
+        let body = make_body(3_000);
+        let server = TestServer::start(vec![], "\"x\"").await;
+        server.add_raw("/t.bin", response_with_padded_chunk_size(&body));
+        let client = native_client();
+        let notices = Notices::default();
+        let dir = tempfile::tempdir().unwrap();
+        // no retries at all: the switch itself must not count as one
+        let opts = FetchOptions {
+            retry: RetryPolicy::none(),
+            ..FetchOptions::default()
+        };
+
+        let outcome = fetch_with(&client, &server.url("/t.bin"), dir.path(), &notices, &opts).await;
+        // reqwest has to accept this response too, or there is nothing to switch to
+        let fetched = outcome.expect("the download must succeed through reqwest");
+        assert_eq!(std::fs::read(&fetched.path).unwrap(), body);
+        assert_eq!(notices.0.lock().unwrap().len(), 1);
+        assert_eq!(client.fallback_sites().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_servers_never_trigger_it() {
+        let server = TestServer::start(make_body(10_000), "\"v1\"").await;
+        let client = native_client();
+        let notices = Notices::default();
+        let dir = tempfile::tempdir().unwrap();
+        fetch_with(
+            &client,
+            &server.url("/f.bin"),
+            dir.path(),
+            &notices,
+            &FetchOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(notices.0.lock().unwrap().is_empty());
+        assert!(client.fallback_sites().is_empty());
+    }
+
+    #[tokio::test]
+    async fn network_failures_do_not_switch_engines() {
+        // a closed port is the server's problem, not a reason to try another client
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let client = native_client();
+        let url = format!("http://127.0.0.1:{port}/x").parse().unwrap();
+        assert!(client.get(url).send().await.is_err());
+        assert!(client.fallback_sites().is_empty());
+        assert!(client.take_notices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_reqwest_engine_has_nothing_to_announce() {
+        let client = AnyClient::new(Engine::Reqwest, "t", Duration::from_secs(5)).unwrap();
+        assert!(client.take_notices().is_empty());
+        assert!(client.fallback_sites().is_empty());
+    }
 }
