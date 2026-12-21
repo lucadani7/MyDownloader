@@ -1,0 +1,6 @@
+/target
+/downloads
+*.part
+*.part.meta
+.idea/
+/100MB.zip
