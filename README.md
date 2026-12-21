@@ -69,9 +69,18 @@ macOS (Apple Silicon and Intel) and Windows (x86_64), an archive with the comman
   `.desktop` file and an icon for your application menu; the command-line program needs nothing extra.
 - **Rust users:** `cargo install mydownloader` installs the command-line program, and
   `cargo install mydownloader --features gui` adds the desktop app.
-- **Homebrew and Scoop:** every release also carries ready-made files (`mydownloader.rb`,
-  `mydownloader-gui.rb`, `mydownloader.json`) for a Homebrew tap and a Scoop bucket. See
-  [Releasing](#releasing).
+- **Homebrew (macOS and Linux):**
+  ```
+  brew tap lucadani7/mydownloader
+  brew install mydownloader                # command-line program
+  brew install --cask mydownloader-gui     # desktop app, macOS only
+  ```
+  The app from the cask is the same unsigned one described above, so the first start needs
+  **Open Anyway** too. The formula was tested on macOS; the cask has not been tried yet (it installs
+  the same `.app.zip` as the download above).
+- **Scoop (Windows):** `scoop bucket add mydownloader https://github.com/lucadani7/scoop-mydownloader`
+  and then `scoop install mydownloader`. Not tested on Windows by the maintainer yet; if it does not
+  work, use the `.zip` above and please open an issue.
 
 ## Build
 
