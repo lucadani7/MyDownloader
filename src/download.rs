@@ -40,6 +40,28 @@ pub struct Fetched {
     pub final_url: Url,
     /// Value of the Content-Type header, if the server sent one.
     pub content_type: Option<String>,
+    /// The `ETag` of the file, if the server sent one.
+    pub etag: Option<String>,
+    /// The `Last-Modified` date of the file, if the server sent one.
+    pub last_modified: Option<String>,
+    /// The server answered `304 Not Modified` to a conditional request: the file that was
+    /// already on disk is still current and was not touched.
+    pub not_modified: bool,
+}
+
+/// What we know about a copy of the file that is already on disk. Sent as
+/// `If-None-Match` and `If-Modified-Since`; the server may answer `304 Not Modified`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+pub(crate) fn header_text(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
 }
 
 /// Replaces everything except letters, digits, `.`, `-` and `_` with `_`.
@@ -135,6 +157,9 @@ pub struct FetchOptions {
     pub min_segment_size: u64,
     /// Limits the total download speed, whatever the number of downloads sharing it.
     pub rate_limit: Option<RateLimiter>,
+    /// A copy of the file is already on disk: ask the server whether it changed. If not,
+    /// the answer is a short `304` and nothing is downloaded (see [`Fetched::not_modified`]).
+    pub validators: Option<Validators>,
 }
 
 impl Default for FetchOptions {
@@ -146,6 +171,7 @@ impl Default for FetchOptions {
             connections: 1,
             min_segment_size: 1 << 20,
             rate_limit: None,
+            validators: None,
         }
     }
 }
@@ -243,14 +269,23 @@ async fn fetch_once(
     let name = file_name_from_url(url);
     // Several connections, if asked for and possible; otherwise (or to continue a download
     // started over one connection) the plain way below
-    if let Some(fetched) = segmented::try_fetch(client, url, out_dir, &name, reporter, opts).await?
-    {
-        return Ok(fetched);
-    }
-
     let final_path = out_dir.join(&name);
     let part_path = out_dir.join(format!("{name}.part"));
     let meta_path = out_dir.join(format!("{name}.part.meta"));
+
+    // A conditional request ("has it changed?") is a single plain GET. A download that was
+    // already started in segments is still continued as such.
+    let leftovers = fs::metadata(&part_path).await.is_ok()
+        || fs::metadata(out_dir.join(format!("{name}.part.segs")))
+            .await
+            .is_ok();
+    if opts.validators.is_none() || leftovers {
+        if let Some(fetched) =
+            segmented::try_fetch(client, url, out_dir, &name, reporter, opts).await?
+        {
+            return Ok(fetched);
+        }
+    }
 
     // How many bytes we already have, and the validator saved earlier
     // (read again on every attempt, so a retry continues where the last one stopped)
@@ -262,6 +297,26 @@ async fn fetch_once(
         req = req.header(header::RANGE, format!("bytes={offset}-"));
         if let Some(v) = &saved_validator {
             req = req.header(header::IF_RANGE, v.trim());
+        }
+    }
+    // Conditional request: only when we have no partial file (that case resumes instead)
+    // and the old copy is still there to fall back on
+    let conditional = match &opts.validators {
+        Some(v)
+            if offset == 0
+                && (v.etag.is_some() || v.last_modified.is_some())
+                && fs::metadata(&final_path).await.is_ok() =>
+        {
+            Some(v)
+        }
+        _ => None,
+    };
+    if let Some(v) = conditional {
+        if let Some(etag) = &v.etag {
+            req = req.header(header::IF_NONE_MATCH, etag);
+        }
+        if let Some(date) = &v.last_modified {
+            req = req.header(header::IF_MODIFIED_SINCE, date);
         }
     }
 
@@ -286,6 +341,24 @@ async fn fetch_once(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
+    let etag = header_text(resp.headers(), header::ETAG);
+    let last_modified = header_text(resp.headers(), header::LAST_MODIFIED);
+
+    // The copy on disk is current. (A 304 to a request that was not conditional is nonsense.)
+    if status == StatusCode::NOT_MODIFIED {
+        let Some(sent) = conditional else {
+            bail!("server responded with 304 to an unconditional request");
+        };
+        return Ok(Fetched {
+            path: final_path,
+            final_url,
+            content_type,
+            etag: etag.or_else(|| sent.etag.clone()),
+            last_modified: last_modified.or_else(|| sent.last_modified.clone()),
+            not_modified: true,
+        });
+    }
+
     // .part was already complete: the server says the offset is past the end
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         fs::rename(&part_path, &final_path).await?;
@@ -294,6 +367,9 @@ async fn fetch_once(
             path: final_path,
             final_url,
             content_type,
+            etag,
+            last_modified,
+            not_modified: false,
         });
     }
     if !status.is_success() {
@@ -379,6 +455,9 @@ async fn fetch_once(
         path: final_path,
         final_url,
         content_type,
+        etag,
+        last_modified,
+        not_modified: false,
     })
 }
 

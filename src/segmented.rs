@@ -14,7 +14,7 @@
 //! answers a range with the whole file), [`try_fetch`] returns `None` and the caller
 //! downloads the file over one connection as usual.
 
-use crate::download::{FetchOptions, Fetched, Refused};
+use crate::download::{header_text, FetchOptions, Fetched, Refused};
 use crate::events::{Reporter, Update};
 use crate::http::Client;
 use crate::polite::{describe, is_retryable_status, retry_after, Transient};
@@ -74,6 +74,8 @@ struct Probe {
     validator: Option<String>,
     final_url: Url,
     content_type: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
 }
 
 /// Splits `size` bytes into `parts` segments of (almost) equal length. `size >= parts`.
@@ -144,6 +146,8 @@ async fn probe(client: &Client, url: &Url, opts: &FetchOptions) -> Option<Probe>
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
+        etag: header_text(headers, header::ETAG),
+        last_modified: header_text(headers, header::LAST_MODIFIED),
     })
 }
 
@@ -436,6 +440,9 @@ pub(crate) async fn try_fetch(
         path: final_path,
         final_url: probe.final_url.clone(),
         content_type: probe.content_type.clone(),
+        etag: probe.etag.clone(),
+        last_modified: probe.last_modified.clone(),
+        not_modified: false,
     }))
 }
 

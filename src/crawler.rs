@@ -14,26 +14,35 @@
 //! can be spaced out (`delay`), temporary failures are retried (`retry`), and `filters`
 //! skip URLs by pattern or files by size. Skipped URLs are counted in `Summary::excluded`.
 //!
+//! Files: every saved file is recorded in a manifest (`manifest.rs`) with its SHA-256 and
+//! the validators the server sent. With `sync`, a later run asks the server about each file
+//! (`If-None-Match`, `If-Modified-Since`) and downloads only what changed. With
+//! `rewrite_links`, the links in the saved pages are pointed at the saved files, so the copy
+//! can be browsed offline.
+//!
 //! Resuming: progress is recorded in a journal (`JOURNAL_FILE` inside the output directory).
 //! Running the same crawl again continues from it: finished URLs are skipped, unfinished and
 //! failed ones are fetched again (each file itself resumes via HTTP Range). The journal is
 //! deleted once a crawl finishes without failures.
 
 use crate::download::{
-    fetch_with, file_name_from_url, sanitize_component, FetchOptions, Fetched, Refused,
+    fetch_with, file_name_from_url, sanitize_component, FetchOptions, Fetched, Refused, Validators,
 };
 use crate::events::{Reporter, Update};
 use crate::extract::extract_links;
 use crate::filters::Filters;
 use crate::http::Client;
 use crate::journal::{self, Event, Journal};
+use crate::manifest::{now_secs, sha256_file, Entry, Manifest};
 use crate::polite::{Pacer, RateLimiter, RetryPolicy};
+use crate::rewrite;
 use crate::robots::RobotsCache;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use futures_util::stream::{self, StreamExt};
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
@@ -63,6 +72,14 @@ pub struct Config {
     pub connections: usize,
     /// Limit for the total download speed, in bytes per second.
     pub rate_limit: Option<u64>,
+    /// Update an earlier download: ask the server about every file we already have and
+    /// fetch only what changed. Ignores a saved (interrupted) journal.
+    pub sync: bool,
+    /// The SHA-256 the start URL's file must have (hex, any case). A file that does not
+    /// match is deleted and counts as failed.
+    pub expect_sha256: Option<String>,
+    /// When the crawl is done, point the links in the saved pages at the saved files.
+    pub rewrite_links: bool,
 }
 
 impl Default for Config {
@@ -79,6 +96,9 @@ impl Default for Config {
             filters: Filters::default(),
             connections: 1,
             rate_limit: None,
+            sync: false,
+            expect_sha256: None,
+            rewrite_links: false,
         }
     }
 }
@@ -93,6 +113,8 @@ pub struct Summary {
     pub skipped: usize,
     /// URLs left out on purpose: filters, robots.txt or the size limit.
     pub excluded: usize,
+    /// `sync` only: files the server confirmed are still current.
+    pub unchanged: usize,
     /// The run was cancelled (Ctrl+C) before the crawl finished.
     pub interrupted: bool,
 }
@@ -147,12 +169,14 @@ struct Ctx<'a> {
     opts: &'a FetchOptions,
     robots: &'a RobotsCache,
     reporter: &'a dyn Reporter,
+    manifest: &'a Mutex<Manifest>,
 }
 
 /// What became of one URL.
 enum Outcome {
-    /// Downloaded; the links found in it (empty unless it was an HTML page we expand).
-    Links(Vec<Url>),
+    /// Done; the links found in it (empty unless it was an HTML page we expand).
+    /// `unchanged`: nothing new was downloaded, the copy on disk is current.
+    Links { links: Vec<Url>, unchanged: bool },
     /// Left out on purpose, for this reason.
     Excluded(String),
 }
@@ -167,7 +191,32 @@ async fn process(ctx: Ctx<'_>, url: &Url, level: u32) -> Result<Outcome> {
     }
 
     let dir = local_dir_for(url, &ctx.cfg.out);
-    let fetched = match fetch_with(ctx.client, url, &dir, ctx.reporter, ctx.opts).await {
+
+    // sync: what do we know about the copy on disk?
+    let known: Option<Entry> = if ctx.cfg.sync {
+        ctx.manifest.lock().unwrap().get(url).cloned()
+    } else {
+        None
+    };
+    let had_copy = known
+        .as_ref()
+        .is_some_and(|e| e.file_in(&ctx.cfg.out).is_file());
+    let validators = known.as_ref().filter(|_| had_copy).map(|e| Validators {
+        etag: e.etag.clone(),
+        last_modified: e.last_modified.clone(),
+    });
+    let conditional_opts;
+    let opts = if validators.is_some() {
+        conditional_opts = FetchOptions {
+            validators,
+            ..ctx.opts.clone()
+        };
+        &conditional_opts
+    } else {
+        ctx.opts
+    };
+
+    let fetched = match fetch_with(ctx.client, url, &dir, ctx.reporter, opts).await {
         Ok(fetched) => fetched,
         Err(err) => {
             if let Some(refused) = err.downcast_ref::<Refused>() {
@@ -176,21 +225,88 @@ async fn process(ctx: Ctx<'_>, url: &Url, level: u32) -> Result<Outcome> {
             return Err(err);
         }
     };
-    ctx.reporter.report(Update::Saved {
-        url: url.clone(),
-        path: fetched.path.clone(),
-    });
 
     let expand = level < ctx.cfg.max_depth
         && (ctx.cfg.any_host || url.host_str() == ctx.start_host)
         && looks_like_html(&fetched);
-    if !expand {
-        return Ok(Outcome::Links(Vec::new()));
+
+    // The server says our copy is current: no download, and the links we saved still count
+    if fetched.not_modified {
+        ctx.reporter.report(Update::Unchanged { url: url.clone() });
+        let links = match (&known, expand) {
+            (Some(entry), true) => entry.links.clone(),
+            _ => Vec::new(),
+        };
+        return Ok(Outcome::Links {
+            links,
+            unchanged: true,
+        });
     }
 
-    let bytes = tokio::fs::read(&fetched.path).await?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(Outcome::Links(extract_links(&fetched.final_url, &text)))
+    // A new or changed file: fingerprint it
+    let path = fetched.path.clone();
+    let (sha256, size) = tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64)> {
+        Ok((sha256_file(&path)?, std::fs::metadata(&path)?.len()))
+    })
+    .await??;
+
+    if level == 0 {
+        if let Some(expected) = &ctx.cfg.expect_sha256 {
+            if !expected.eq_ignore_ascii_case(&sha256) {
+                let _ = tokio::fs::remove_file(&fetched.path).await;
+                bail!(
+                    "checksum mismatch: expected SHA-256 {}, got {sha256}; the file was removed",
+                    expected.to_ascii_lowercase()
+                );
+            }
+        }
+    }
+
+    // Every link of an HTML page is saved with it (so a later sync run can follow the page
+    // without downloading it again); only some of them are followed now
+    let all_links = if looks_like_html(&fetched) {
+        let bytes = tokio::fs::read(&fetched.path).await?;
+        extract_links(&fetched.final_url, &String::from_utf8_lossy(&bytes))
+    } else {
+        Vec::new()
+    };
+
+    let relative = fetched
+        .path
+        .strip_prefix(&ctx.cfg.out)
+        .unwrap_or(&fetched.path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    // the same bytes as the copy we had (a server without validators cannot say so itself)
+    let unchanged = had_copy && known.as_ref().is_some_and(|e| e.sha256 == sha256);
+    ctx.manifest.lock().unwrap().record(Entry {
+        url: url.clone(),
+        final_url: fetched.final_url.clone(),
+        path: relative,
+        size,
+        sha256,
+        etag: fetched.etag.clone(),
+        last_modified: fetched.last_modified.clone(),
+        content_type: fetched.content_type.clone(),
+        fetched_at: now_secs(),
+        links: all_links.clone(),
+        rewritten_sha256: None,
+    })?;
+
+    if unchanged {
+        ctx.reporter.report(Update::Unchanged { url: url.clone() });
+    } else {
+        ctx.reporter.report(Update::Saved {
+            url: url.clone(),
+            path: fetched.path.clone(),
+        });
+    }
+    Ok(Outcome::Links {
+        links: if expand { all_links } else { Vec::new() },
+        unchanged,
+    })
 }
 
 /// Crawls until done or until Ctrl+C is pressed.
@@ -224,7 +340,7 @@ where
     let start = normalize(start);
 
     // A saved journal is reused only if it belongs to exactly this crawl
-    let previous = if cfg.fresh {
+    let previous = if cfg.fresh || cfg.sync {
         None
     } else {
         journal::replay(&journal_path)?
@@ -276,6 +392,7 @@ where
     };
 
     tokio::pin!(cancel);
+    let manifest = Mutex::new(Manifest::open(&cfg.out)?);
 
     let opts = FetchOptions {
         retry: cfg.retry.clone(),
@@ -293,6 +410,7 @@ where
         opts: &opts,
         robots: &robots,
         reporter,
+        manifest: &manifest,
     };
 
     'levels: for level in 0..=cfg.max_depth {
@@ -328,7 +446,7 @@ where
             let Some((url, res)) = item else { break };
 
             match res {
-                Ok(Outcome::Links(links)) => {
+                Ok(Outcome::Links { links, unchanged }) => {
                     // Journal the discovered links first, then mark this URL as done
                     for link in links {
                         let link = normalize(link);
@@ -347,7 +465,11 @@ where
                         by_level.entry(level + 1).or_default().push(link);
                     }
                     journal.append(&Event::Done { url })?;
-                    summary.downloaded += 1;
+                    if unchanged {
+                        summary.unchanged += 1;
+                    } else {
+                        summary.downloaded += 1;
+                    }
                 }
                 Ok(Outcome::Excluded(reason)) => {
                     // Decided on purpose, so it is not retried when the crawl is resumed
@@ -367,6 +489,30 @@ where
     }
 
     drop(journal);
+
+    let mut manifest = manifest.into_inner().unwrap();
+    if !summary.interrupted && cfg.rewrite_links {
+        let text = match rewrite::rewrite_site(&cfg.out, &mut manifest) {
+            Ok(done) => format!(
+                "made {} links work offline in {} pages{}",
+                done.links,
+                done.pages,
+                if done.skipped > 0 {
+                    format!(
+                        " ({} pages are not UTF-8 and were left alone)",
+                        done.skipped
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+            Err(e) => format!("could not rewrite the links for offline browsing: {e}"),
+        };
+        reporter.report(Update::Notice { text });
+    }
+    let _ = manifest.compact();
+    drop(manifest);
+
     if !summary.interrupted && summary.failed == 0 {
         let _ = std::fs::remove_file(&journal_path); // nothing left to resume
     }

@@ -42,6 +42,10 @@ cargo run --release -- <URL> [options]
 | `--max-size <SIZE>` | none | Skip files larger than this, e.g. `500K`, `20M`, `1G` |
 | `-c, --connections <N>` | `1` | Fetch big files over N connections at once |
 | `--limit-rate <SIZE>` | none | Cap the total download speed per second, e.g. `500K`, `2M` |
+| `--sync` | off | Update an earlier download: ask the server about each file, fetch only what changed |
+| `--sha256 <HEX>` | none | The SHA-256 the file at the URL must have; a file that does not match is deleted |
+| `--rewrite-links` | off | When done, point the links in the saved pages at the saved files (offline browsing) |
+| `--verify` | off | Check the saved files in `-o` against their recorded SHA-256, then exit (no URL needed) |
 | `--engine <NAME>` | `reqwest` | HTTP client: `reqwest` (library) or `native` (our own HTTP/1.1 client) |
 
 Examples:
@@ -127,6 +131,35 @@ the default stays at one.
 cargo run --release -- https://example.com/docs/ -d 2 --delay-ms 500 --exclude '/old/' --max-size 50M
 ```
 
+## Keeping a copy up to date, and checking it
+
+Every file the crawler saves is recorded in `<out>/.mydownloader-files.jsonl`: where it came from,
+its size and **SHA-256**, the `ETag` and `Last-Modified` the server sent, and (for pages) the links
+found in it.
+
+```
+mydownloader --verify -o downloads                 # re-hash everything, list CHANGED / MISSING files
+mydownloader -d 0 --sha256 <64 hex digits> https://example.com/file.iso
+mydownloader --sync -d 2 -o downloads https://example.com/
+mydownloader --rewrite-links -d 2 https://example.com/
+```
+
+- `--verify` exits with 1 if any file changed or is gone.
+- `--sha256` is checked after the download; on a mismatch the file is deleted and the run fails.
+- `--sync` repeats the crawl, but for every file we already have it sends `If-None-Match` and
+  `If-Modified-Since`. A `304 Not Modified` costs a few hundred bytes instead of the whole file, and
+  the links of a page that did not change are still followed (they are kept in the manifest). Files
+  that changed are downloaded again; files from servers that send neither validator are downloaded
+  again too, and counted as unchanged if the bytes turn out identical. Files that disappeared from
+  the server are left on disk.
+- `--rewrite-links` runs after a completed crawl. A link that points to a downloaded file becomes
+  a relative path (`../img/a.png`); everything else stays as it was. Only `href`, `src` and `poster`
+  are rewritten, not `srcset`, `<base>` or CSS `url(...)`, and pages that are not UTF-8 are left alone.
+  The manifest remembers the hash of the rewritten page, so `--verify` still passes.
+
+In the desktop app these are under *Speed, politeness and filters*: "Update an earlier download",
+"Make links work offline when done", the expected SHA-256 box, and the **Check saved files** button.
+
 ## Two HTTP clients
 
 Everything above the network goes through `src/http.rs`, which is one client type with two engines:
@@ -200,6 +233,8 @@ src/polite.rs     retry policy, Retry-After, per-host pacing, speed limit
 src/robots.rs     robots.txt parsing and cache
 src/filters.rs    include/exclude patterns and size limit
 src/journal.rs    crawl journal
+src/manifest.rs   what was saved: SHA-256, validators, links; verify
+src/rewrite.rs    links in saved pages -> relative paths
 src/events.rs     progress events (Reporter trait)
 src/main.rs       command-line front end
 gui/main.rs       egui desktop app
@@ -215,6 +250,8 @@ and the desktop app are thin front ends on top of it.
 - The speed limit counts the bytes of the downloaded files; HTTP headers and `HEAD` or `robots.txt` requests are not counted.
 - Links created by JavaScript are not seen, and links inside the downloaded pages are not rewritten for offline browsing.
 - Two URLs that map to the same local file are downloaded once.
+- `--sync` downloads a changed file over a single connection, even with `-c` above 1.
+- `--sha256` applies to the first URL only, so it is meant for single files (`-d 0`).
 - The `native` engine speaks HTTP/1.1 only and ignores `HTTPS_PROXY`; behind a proxy use the default engine (a connection that fails because of the proxy is a network failure, so it does not fall back).
 
 ## License

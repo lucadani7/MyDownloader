@@ -29,6 +29,8 @@ pub struct RecordedRequest {
     pub path: String,
     pub range: Option<String>,
     pub if_range: Option<String>,
+    pub if_none_match: Option<String>,
+    pub if_modified_since: Option<String>,
     /// When the request arrived.
     pub at: std::time::Instant,
 }
@@ -40,6 +42,15 @@ struct Failure {
     retry_after: Option<u32>,
 }
 
+/// A resource served at one path.
+#[derive(Clone)]
+struct Route {
+    content_type: String,
+    body: Vec<u8>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
 struct State {
     body: Vec<u8>,
     etag: String,
@@ -47,7 +58,7 @@ struct State {
     interrupt_first_at: Option<usize>,
     requests: Vec<RecordedRequest>,
     /// Extra resources: path -> (content type, body). Always served with a plain 200.
-    routes: HashMap<String, (String, Vec<u8>)>,
+    routes: HashMap<String, Route>,
     failures: HashMap<String, Failure>,
     /// Path -> bytes written as they are, then the connection is closed.
     raw: HashMap<String, Vec<u8>>,
@@ -107,11 +118,29 @@ impl TestServer {
 
     /// Adds a resource served at exactly `path` (query string included).
     pub fn add_route(&self, path: &str, content_type: &str, body: Vec<u8>) {
-        self.state
-            .lock()
-            .unwrap()
-            .routes
-            .insert(path.to_string(), (content_type.to_string(), body));
+        self.add_route_with_validators(path, content_type, body, None, None);
+    }
+
+    /// Like `add_route`, with an `ETag` and/or `Last-Modified` header. The server answers
+    /// `304 Not Modified` to `If-None-Match` (or, without an ETag, `If-Modified-Since`)
+    /// that match.
+    pub fn add_route_with_validators(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) {
+        self.state.lock().unwrap().routes.insert(
+            path.to_string(),
+            Route {
+                content_type: content_type.to_string(),
+                body,
+                etag: etag.map(str::to_string),
+                last_modified: last_modified.map(str::to_string),
+            },
+        );
     }
 
     /// The next `times` requests to `path` get `status` (for example `"503 Service Unavailable"`),
@@ -196,6 +225,20 @@ struct Plan {
     cut_after: Option<usize>,
 }
 
+/// Does a conditional request say the client's copy is current? `If-None-Match` wins over
+/// `If-Modified-Since` when both are sent (RFC 9110, section 13.2.2).
+fn is_current(
+    (if_none_match, if_modified_since): (Option<&str>, Option<&str>),
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> bool {
+    match (if_none_match, if_modified_since) {
+        (Some(wanted), _) => etag.is_some_and(|e| wanted == "*" || wanted == e),
+        (None, Some(date)) => last_modified.is_some_and(|m| m == date),
+        (None, None) => false,
+    }
+}
+
 /// `bytes=N-` or `bytes=N-M` -> (N, M)
 fn parse_range(value: &str) -> Option<(usize, Option<usize>)> {
     let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
@@ -212,6 +255,7 @@ fn build_response(
     path: &str,
     range: Option<&str>,
     if_range: Option<&str>,
+    conditional: (Option<&str>, Option<&str>),
     is_head: bool,
 ) -> Plan {
     if let Some(failure) = st.failures.get_mut(path) {
@@ -230,11 +274,33 @@ fn build_response(
         }
     }
 
-    if let Some((content_type, body)) = st.routes.get(path).cloned() {
+    if let Some(route) = st.routes.get(path).cloned() {
+        let mut headers = vec![("Content-Type".to_string(), route.content_type)];
+        if let Some(etag) = &route.etag {
+            headers.push(("ETag".to_string(), etag.clone()));
+        }
+        if let Some(date) = &route.last_modified {
+            headers.push(("Last-Modified".to_string(), date.clone()));
+        }
+        if is_current(
+            conditional,
+            route.etag.as_deref(),
+            route.last_modified.as_deref(),
+        ) {
+            return Plan {
+                status: "304 Not Modified",
+                headers: headers
+                    .into_iter()
+                    .filter(|(k, _)| k != "Content-Type")
+                    .collect(),
+                body: vec![],
+                cut_after: None,
+            };
+        }
         return Plan {
             status: "200 OK",
-            headers: vec![("Content-Type".to_string(), content_type)],
-            body,
+            headers,
+            body: route.body,
             cut_after: None,
         };
     }
@@ -243,6 +309,15 @@ fn build_response(
         return Plan {
             status: "404 Not Found",
             headers: vec![],
+            body: vec![],
+            cut_after: None,
+        };
+    }
+
+    if is_current(conditional, Some(&st.etag), None) {
+        return Plan {
+            status: "304 Not Modified",
+            headers: vec![("ETag".to_string(), st.etag.clone())],
             body: vec![],
             cut_after: None,
         };
@@ -340,11 +415,14 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
         let path = parts.next().unwrap_or("/").to_string();
 
         let (mut range, mut if_range) = (None, None);
+        let (mut if_none_match, mut if_modified_since) = (None, None);
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 match k.trim().to_ascii_lowercase().as_str() {
                     "range" => range = Some(v.trim().to_string()),
                     "if-range" => if_range = Some(v.trim().to_string()),
+                    "if-none-match" => if_none_match = Some(v.trim().to_string()),
+                    "if-modified-since" => if_modified_since = Some(v.trim().to_string()),
                     _ => {}
                 }
             }
@@ -358,6 +436,8 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
                 path: path.clone(),
                 range: range.clone(),
                 if_range: if_range.clone(),
+                if_none_match: if_none_match.clone(),
+                if_modified_since: if_modified_since.clone(),
                 at: std::time::Instant::now(),
             });
             let raw = st.raw.get(&path).cloned();
@@ -370,6 +450,7 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
                     &path,
                     range.as_deref(),
                     if_range.as_deref(),
+                    (if_none_match.as_deref(), if_modified_since.as_deref()),
                     method == "HEAD",
                 ))
             };

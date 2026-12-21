@@ -31,6 +31,9 @@ pub enum Update {
         delay: Duration,
         reason: String,
     },
+    /// `--sync`: the file on disk is still current (the server said `304 Not Modified`, or
+    /// the download turned out identical). Nothing was changed.
+    Unchanged { url: Url },
     /// The URL was left out on purpose (filter, robots.txt, size limit). Not an error.
     Excluded { url: Url, reason: String },
     /// Something the user should know that does not belong to one URL (for example: the

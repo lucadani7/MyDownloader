@@ -1,0 +1,545 @@
+//! Stage 4: the manifest and integrity checks, `--sync` (conditional requests) and
+//! rewriting links for offline browsing.
+
+mod common;
+
+use common::{make_body, saved, TestServer};
+use mydownloader::crawler::{crawl_with_cancel, Config, Summary};
+use mydownloader::events::{Reporter, Update};
+use mydownloader::filters::Filters;
+use mydownloader::manifest::{self, sha256_hex, Manifest, MANIFEST_FILE};
+use mydownloader::polite::RetryPolicy;
+use std::path::Path;
+use std::sync::Mutex;
+use url::Url;
+
+const HTML: &str = "text/html; charset=utf-8";
+const BIN: &str = "application/octet-stream";
+const DATE: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
+
+/// Remembers the updates that matter to these tests.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<String>>);
+
+impl Recorder {
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Reporter for Recorder {
+    fn report(&self, update: Update) {
+        let line = match update {
+            Update::Saved { url, .. } => format!("saved {}", url.path()),
+            Update::Unchanged { url } => format!("unchanged {}", url.path()),
+            Update::Notice { text } => format!("notice {text}"),
+            _ => return,
+        };
+        self.0.lock().unwrap().push(line);
+    }
+}
+
+async fn run_with(
+    start: Url,
+    out: &Path,
+    depth: u32,
+    tweak: impl FnOnce(&mut Config),
+) -> (Summary, Vec<String>) {
+    let mut cfg = Config {
+        max_depth: depth,
+        out: out.to_path_buf(),
+        respect_robots: false,
+        retry: RetryPolicy::none(), // a refused connection must not slow the tests down
+        ..Config::default()
+    };
+    tweak(&mut cfg);
+    let recorder = Recorder::default();
+    let summary = crawl_with_cancel(
+        &common::client(),
+        start,
+        &cfg,
+        &recorder,
+        std::future::pending::<()>(),
+    )
+    .await
+    .unwrap();
+    (summary, recorder.lines())
+}
+
+/// A site whose files carry validators:
+///   /index.html  (ETag)          -> page2.html, file.bin
+///   /page2.html  (ETag)          -> /deep.html
+///   /deep.html   (Last-Modified) -> /deeper.bin
+///   /file.bin, /deeper.bin       (ETag)
+async fn validated_site() -> TestServer {
+    let server = TestServer::start(make_body(10), "\"main\"").await;
+    server.add_route_with_validators(
+        "/index.html",
+        HTML,
+        br#"<a href="page2.html">2</a> <a href="file.bin">f</a>"#.to_vec(),
+        Some("\"i1\""),
+        None,
+    );
+    server.add_route_with_validators(
+        "/page2.html",
+        HTML,
+        br#"<a href="/deep.html">deep</a>"#.to_vec(),
+        Some("\"p1\""),
+        None,
+    );
+    server.add_route_with_validators(
+        "/deep.html",
+        HTML,
+        br#"<a href="/deeper.bin">bin</a>"#.to_vec(),
+        None,
+        Some(DATE),
+    );
+    server.add_route_with_validators("/file.bin", BIN, make_body(2_000), Some("\"f1\""), None);
+    server.add_route_with_validators("/deeper.bin", BIN, make_body(4_000), Some("\"d1\""), None);
+    server
+}
+
+fn manifest_of(out: &Path) -> Manifest {
+    Manifest::open(out).unwrap()
+}
+
+fn gets(server: &TestServer) -> Vec<common::RecordedRequest> {
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET")
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Manifest and integrity
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn every_saved_file_is_recorded_with_hash_size_validators_and_links() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+    assert_eq!((s.downloaded, s.failed), (3, 0));
+
+    let m = manifest_of(dir.path());
+    assert_eq!(m.len(), 3);
+
+    let file = m.get(&server.url("/file.bin")).unwrap();
+    assert_eq!(file.path, "127.0.0.1/file.bin");
+    assert_eq!(file.size, 2_000);
+    assert_eq!(file.sha256, sha256_hex(&make_body(2_000)));
+    assert_eq!(file.etag.as_deref(), Some("\"f1\""));
+    assert_eq!(file.content_type.as_deref(), Some(BIN));
+    assert!(file.links.is_empty());
+    assert!(file.fetched_at > 1_700_000_000);
+
+    let index = m.get(&server.url("/index.html")).unwrap();
+    assert_eq!(index.etag.as_deref(), Some("\"i1\""));
+    let links: Vec<&str> = index.links.iter().map(Url::path).collect();
+    assert_eq!(links, ["/page2.html", "/file.bin"]);
+
+    // a page at the depth limit is not followed, but its links are still recorded
+    let page2 = m.get(&server.url("/page2.html")).unwrap();
+    assert_eq!(page2.links.len(), 1);
+    assert!(!saved(dir.path(), "deep.html"));
+
+    // only one line per URL after the crawl
+    let text = std::fs::read_to_string(dir.path().join(MANIFEST_FILE)).unwrap();
+    assert_eq!(text.lines().count(), 3);
+}
+
+#[tokio::test]
+async fn the_expected_sha256_of_the_start_file_is_checked() {
+    let body = make_body(50_000);
+    let server = TestServer::start(vec![], "\"x\"").await;
+    server.add_route("/data.bin", BIN, body.clone());
+    let dir = tempfile::tempdir().unwrap();
+
+    // right hash (and upper case is fine)
+    let expected = sha256_hex(&body).to_uppercase();
+    let (s, _) = run_with(server.url("/data.bin"), dir.path(), 0, |c| {
+        c.expect_sha256 = Some(expected.clone());
+    })
+    .await;
+    assert_eq!((s.downloaded, s.failed), (1, 0));
+    assert!(saved(dir.path(), "data.bin"));
+}
+
+#[tokio::test]
+async fn a_wrong_sha256_deletes_the_file_and_counts_as_failed() {
+    let server = TestServer::start(vec![], "\"x\"").await;
+    server.add_route("/data.bin", BIN, make_body(50_000));
+    let dir = tempfile::tempdir().unwrap();
+
+    let (s, _) = run_with(server.url("/data.bin"), dir.path(), 0, |c| {
+        c.expect_sha256 = Some(sha256_hex(b"something else"));
+    })
+    .await;
+    assert_eq!((s.downloaded, s.failed), (0, 1));
+    assert!(
+        !saved(dir.path(), "data.bin"),
+        "a corrupt file must not stay"
+    );
+    assert!(manifest_of(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn verify_reports_changed_and_missing_files() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+
+    std::fs::write(dir.path().join("127.0.0.1/file.bin"), b"damaged").unwrap();
+    std::fs::remove_file(dir.path().join("127.0.0.1/page2.html")).unwrap();
+    let report = manifest::verify(dir.path()).unwrap();
+    assert_eq!(report.checked, 3);
+    assert_eq!(report.changed, ["127.0.0.1/file.bin"]);
+    assert_eq!(report.missing, ["127.0.0.1/page2.html"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sync
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_sync_run_over_an_unchanged_site_downloads_nothing() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (first, _) = run_with(server.url("/index.html"), dir.path(), 3, |_| {}).await;
+    assert_eq!((first.downloaded, first.failed), (5, 0));
+    let before = server.requests().len();
+
+    let (second, lines) =
+        run_with(server.url("/index.html"), dir.path(), 3, |c| c.sync = true).await;
+    assert_eq!(
+        (second.downloaded, second.unchanged, second.failed),
+        (0, 5, 0),
+        "{lines:?}"
+    );
+
+    // every file was asked about, with the validator the server gave
+    let asked: Vec<_> = gets(&server).split_off(before);
+    assert_eq!(asked.len(), 5);
+    for request in &asked {
+        let by_etag = request.if_none_match.is_some();
+        let by_date = request.if_modified_since.as_deref() == Some(DATE);
+        assert!(by_etag || by_date, "{request:?}");
+    }
+    let deep = asked.iter().find(|r| r.path == "/deep.html").unwrap();
+    assert_eq!(deep.if_none_match, None, "no ETag was known: asked by date");
+    // the pages that answered 304 were still followed, all the way down
+    assert!(asked.iter().any(|r| r.path == "/deeper.bin"));
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("unchanged")).count(),
+        5
+    );
+    assert!(lines.iter().all(|l| !l.starts_with("saved")));
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn a_sync_run_fetches_only_what_changed() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 3, |_| {}).await;
+
+    let new_body = make_body(3_333);
+    server.add_route_with_validators("/file.bin", BIN, new_body.clone(), Some("\"f2\""), None);
+
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 3, |c| c.sync = true).await;
+    assert_eq!((s.downloaded, s.unchanged), (1, 4), "{lines:?}");
+    assert!(lines.contains(&"saved /file.bin".to_string()));
+
+    assert_eq!(
+        std::fs::read(dir.path().join("127.0.0.1/file.bin")).unwrap(),
+        new_body
+    );
+    let m = manifest_of(dir.path());
+    let entry = m.get(&server.url("/file.bin")).unwrap();
+    assert_eq!(entry.etag.as_deref(), Some("\"f2\""));
+    assert_eq!(entry.sha256, sha256_hex(&new_body));
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn a_changed_page_brings_its_new_links() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+
+    server.add_route_with_validators("/new.bin", BIN, make_body(500), Some("\"n1\""), None);
+    server.add_route_with_validators(
+        "/index.html",
+        HTML,
+        br#"<a href="page2.html">2</a> <a href="file.bin">f</a> <a href="new.bin">new</a>"#
+            .to_vec(),
+        Some("\"i2\""),
+        None,
+    );
+
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 1, |c| c.sync = true).await;
+    // the page itself and the new file are downloaded, the other two are unchanged
+    assert_eq!((s.downloaded, s.unchanged, s.failed), (2, 2, 0));
+    assert!(saved(dir.path(), "new.bin"));
+}
+
+#[tokio::test]
+async fn a_file_deleted_from_disk_is_fetched_again_without_asking() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+    std::fs::remove_file(dir.path().join("127.0.0.1/file.bin")).unwrap();
+    let before = server.requests().len();
+
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 1, |c| c.sync = true).await;
+    assert_eq!((s.downloaded, s.unchanged), (1, 2));
+    assert!(saved(dir.path(), "file.bin"));
+
+    let file_request = gets(&server)
+        .split_off(before)
+        .into_iter()
+        .find(|r| r.path == "/file.bin")
+        .unwrap();
+    assert_eq!(file_request.if_none_match, None);
+}
+
+#[tokio::test]
+async fn without_validators_an_identical_file_still_counts_as_unchanged() {
+    // a server that sends neither ETag nor Last-Modified cannot answer 304
+    let server = TestServer::start(vec![], "\"x\"").await;
+    server.add_route("/plain.bin", BIN, make_body(1_000));
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/plain.bin"), dir.path(), 0, |_| {}).await;
+    let before = server.requests().len();
+
+    let (s, lines) = run_with(server.url("/plain.bin"), dir.path(), 0, |c| c.sync = true).await;
+    assert_eq!((s.downloaded, s.unchanged), (0, 1), "{lines:?}");
+    let request = &gets(&server).split_off(before)[0];
+    assert_eq!(
+        (&request.if_none_match, &request.if_modified_since),
+        (&None, &None)
+    );
+
+    // and when it did change, it is downloaded
+    server.add_route("/plain.bin", BIN, make_body(1_001));
+    let (s, _) = run_with(server.url("/plain.bin"), dir.path(), 0, |c| c.sync = true).await;
+    assert_eq!((s.downloaded, s.unchanged), (1, 0));
+}
+
+#[tokio::test]
+async fn sync_with_no_earlier_download_just_downloads() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 1, |c| c.sync = true).await;
+    assert_eq!((s.downloaded, s.unchanged), (3, 0));
+    assert!(gets(&server).iter().all(|r| r.if_none_match.is_none()));
+}
+
+#[tokio::test]
+async fn without_sync_nothing_is_asked_conditionally() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+    // a plain second run is a new crawl: everything is downloaded again, unconditionally
+    assert_eq!((s.downloaded, s.unchanged), (3, 0));
+    assert!(gets(&server)
+        .iter()
+        .all(|r| r.if_none_match.is_none() && r.if_modified_since.is_none()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offline links
+// ---------------------------------------------------------------------------------------------
+
+/// index.html (absolute and relative links, a fragment, an outside link)
+///   -> sub/p.html (links back up to /index.html and across to /img/a.png)
+///   -> img/a.png
+async fn offline_site() -> TestServer {
+    let server = TestServer::start(vec![], "\"x\"").await;
+    let absolute = server.url("/sub/p.html");
+    server.add_route_with_validators(
+        "/index.html",
+        HTML,
+        format!(
+            r##"<html><body>
+            <a href="{absolute}#part">absolute</a>
+            <img src="img/a.png"> <a href="/img/a.png">again</a>
+            <a href="http://127.0.0.1:9/outside.html">outside</a>
+            <a href="/missing/never.zip">z</a> <a href="#top">top</a>
+            </body></html>"##
+        )
+        .into_bytes(),
+        Some("\"i1\""),
+        None,
+    );
+    server.add_route_with_validators(
+        "/sub/p.html",
+        HTML,
+        br#"<a href="/index.html">home</a> <img src="../img/a.png">"#.to_vec(),
+        Some("\"p1\""),
+        None,
+    );
+    server.add_route_with_validators(
+        "/img/a.png",
+        "image/png",
+        make_body(300),
+        Some("\"a1\""),
+        None,
+    );
+    server
+}
+
+fn read(out: &Path, rel: &str) -> String {
+    std::fs::read_to_string(out.join("127.0.0.1").join(rel)).unwrap()
+}
+
+#[tokio::test]
+async fn links_to_downloaded_files_become_relative_paths() {
+    let server = offline_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 2, |c| {
+        c.rewrite_links = true;
+        // a link we deliberately do not download must stay as it is
+        c.filters = Filters::new(&[], &["outside".to_string()], None).unwrap();
+    })
+    .await;
+    assert_eq!((s.downloaded, s.failed, s.excluded), (3, 1, 1), "{lines:?}"); // /missing/... is a 404
+
+    let index = read(dir.path(), "index.html");
+    assert!(index.contains(r##"href="sub/p.html#part""##), "{index}");
+    assert!(index.contains(r#"src="img/a.png""#));
+    assert!(index.contains(r#"href="img/a.png""#));
+    // not downloaded: untouched
+    assert!(index.contains("http://127.0.0.1:9/outside.html"));
+    assert!(index.contains(r#"href="/missing/never.zip""#));
+    assert!(index.contains(r##"href="#top""##));
+
+    // from a sub folder, the way back goes up
+    let page = read(dir.path(), "sub/p.html");
+    assert!(page.contains(r#"href="../index.html""#), "{page}");
+    assert!(page.contains(r#"src="../img/a.png""#), "{page}");
+
+    // the user is told, and the manifest knows the pages were changed
+    assert!(
+        lines.iter().any(|l| l.starts_with("notice made")),
+        "{lines:?}"
+    );
+    let m = manifest_of(dir.path());
+    let entry = m.get(&server.url("/index.html")).unwrap();
+    assert_eq!(entry.sha256, sha256_hex(&original_index(&server)));
+    assert_eq!(
+        entry.rewritten_sha256.as_deref(),
+        Some(sha256_hex(index.as_bytes()).as_str())
+    );
+    // and verify accepts the rewritten pages
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+fn original_index(server: &TestServer) -> Vec<u8> {
+    let absolute = server.url("/sub/p.html");
+    format!(
+        r##"<html><body>
+            <a href="{absolute}#part">absolute</a>
+            <img src="img/a.png"> <a href="/img/a.png">again</a>
+            <a href="http://127.0.0.1:9/outside.html">outside</a>
+            <a href="/missing/never.zip">z</a> <a href="#top">top</a>
+            </body></html>"##
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn without_the_option_the_pages_stay_as_downloaded() {
+    let server = offline_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 2, |_| {}).await;
+    assert_eq!(
+        read(dir.path(), "index.html").into_bytes(),
+        original_index(&server)
+    );
+    let m = manifest_of(dir.path());
+    assert_eq!(
+        m.get(&server.url("/index.html")).unwrap().rewritten_sha256,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_sync_run_keeps_the_rewritten_pages_and_follows_their_saved_links() {
+    let server = offline_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 2, |c| {
+        c.rewrite_links = true
+    })
+    .await;
+    let rewritten = read(dir.path(), "index.html");
+    let before = server.requests().len();
+
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 2, |c| {
+        c.sync = true;
+        c.rewrite_links = true;
+    })
+    .await;
+    // the page answered 304, so it was not touched, and its links (kept in the manifest,
+    // since the file itself no longer holds the original URLs) were still followed
+    assert_eq!((s.downloaded, s.unchanged), (0, 3));
+    assert_eq!(read(dir.path(), "index.html"), rewritten);
+    assert!(gets(&server)
+        .split_off(before)
+        .iter()
+        .any(|r| r.path == "/sub/p.html"));
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn a_changed_page_is_rewritten_again_after_a_sync() {
+    let server = offline_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 2, |c| {
+        c.rewrite_links = true
+    })
+    .await;
+
+    server.add_route_with_validators(
+        "/sub/p.html",
+        HTML,
+        br#"<a href="/index.html">home v2</a>"#.to_vec(),
+        Some("\"p2\""),
+        None,
+    );
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 2, |c| {
+        c.sync = true;
+        c.rewrite_links = true;
+    })
+    .await;
+    assert_eq!((s.downloaded, s.unchanged), (1, 2));
+    let page = read(dir.path(), "sub/p.html");
+    assert!(
+        page.contains("home v2") && page.contains(r#"href="../index.html""#),
+        "{page}"
+    );
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn pages_that_are_not_utf8_are_left_alone() {
+    let server = TestServer::start(vec![], "\"x\"").await;
+    let mut latin1 = br#"<a href="file.bin">f</a> caf"#.to_vec();
+    latin1.push(0xE9); // "é" in Latin-1: not valid UTF-8
+    server.add_route("/index.html", HTML, latin1.clone());
+    server.add_route("/file.bin", BIN, make_body(10));
+    let dir = tempfile::tempdir().unwrap();
+
+    let (_, lines) = run_with(server.url("/index.html"), dir.path(), 1, |c| {
+        c.rewrite_links = true
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(dir.path().join("127.0.0.1/index.html")).unwrap(),
+        latin1
+    );
+    assert!(lines.iter().any(|l| l.contains("not UTF-8")), "{lines:?}");
+}

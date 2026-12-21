@@ -6,6 +6,7 @@ use mydownloader::download::file_name_from_url;
 use mydownloader::events::{Reporter, Update};
 use mydownloader::filters::{parse_size, Filters};
 use mydownloader::http::{Client, Engine};
+use mydownloader::manifest::{self, is_sha256_hex};
 use mydownloader::polite::RetryPolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,7 +19,8 @@ use url::Url;
 #[command(version, about)]
 struct Args {
     /// URL to download (a file, or a web page whose linked files are downloaded too)
-    url: Url,
+    #[arg(required_unless_present = "verify")]
+    url: Option<Url>,
 
     /// Directory where files are saved
     #[arg(short, long, default_value = "downloads")]
@@ -72,6 +74,24 @@ struct Args {
     /// Limit the total download speed, in bytes per second, for example 500K or 2M
     #[arg(long, value_parser = parse_size)]
     limit_rate: Option<u64>,
+
+    /// Update an earlier download: ask the server about each file and fetch only what changed
+    #[arg(long)]
+    sync: bool,
+
+    /// The SHA-256 the file at the given URL must have (64 hex digits). A file that does not
+    /// match is deleted. Meant for a single file (`-d 0`); with deeper crawls it applies to the
+    /// first URL only.
+    #[arg(long, value_name = "HEX", value_parser = parse_sha256)]
+    sha256: Option<String>,
+
+    /// When done, make the links in the saved pages point at the saved files (offline browsing)
+    #[arg(long)]
+    rewrite_links: bool,
+
+    /// Check the files in the output directory against their recorded SHA-256, then exit
+    #[arg(long, conflicts_with_all = ["url", "sync", "sha256", "rewrite_links"])]
+    verify: bool,
 
     /// HTTP client to use: `reqwest` (the library) or `native` (our own HTTP/1.1 client)
     #[arg(long, value_parser = clap::value_parser!(Engine), default_value_t = Engine::Reqwest)]
@@ -156,6 +176,10 @@ impl Reporter for CliReporter {
                 self.remove_bar(&url);
                 self.multi.suspend(|| println!("skipped {url}: {reason}"));
             }
+            Update::Unchanged { url } => {
+                self.remove_bar(&url);
+                self.multi.suspend(|| println!("unchanged {url}"));
+            }
             Update::Notice { text } => {
                 self.multi.suspend(|| eprintln!("note: {text}"));
             }
@@ -163,9 +187,43 @@ impl Reporter for CliReporter {
     }
 }
 
+fn parse_sha256(text: &str) -> Result<String, String> {
+    if is_sha256_hex(text.trim()) {
+        Ok(text.trim().to_ascii_lowercase())
+    } else {
+        Err("a SHA-256 is 64 hexadecimal digits".to_string())
+    }
+}
+
+/// `--verify`: checks the saved files and returns the exit code.
+fn verify_command(out: &std::path::Path) -> Result<i32> {
+    let report = manifest::verify(out)?;
+    if report.checked == 0 {
+        println!("Nothing to check: no recorded files in {}", out.display());
+        return Ok(0);
+    }
+    for path in &report.changed {
+        println!("CHANGED  {path}");
+    }
+    for path in &report.missing {
+        println!("MISSING  {path}");
+    }
+    println!(
+        "{} files checked: {} ok, {} changed, {} missing",
+        report.checked,
+        report.ok,
+        report.changed.len(),
+        report.missing.len()
+    );
+    Ok(if report.is_clean() { 0 } else { 1 })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.verify {
+        std::process::exit(verify_command(&args.out)?);
+    }
 
     let client = Client::new(
         args.engine,
@@ -189,13 +247,19 @@ async fn main() -> Result<()> {
         filters,
         connections: args.connections.max(1),
         rate_limit: args.limit_rate,
+        sync: args.sync,
+        expect_sha256: args.sha256,
+        rewrite_links: args.rewrite_links,
     };
     let reporter = CliReporter::new();
 
-    let summary = crawl(&client, args.url, &cfg, &reporter).await?;
+    let Some(url) = args.url else {
+        unreachable!("clap requires a URL unless --verify is given");
+    };
+    let summary = crawl(&client, url, &cfg, &reporter).await?;
     println!(
-        "{} downloaded, {} failed, {} skipped (finished in an earlier run), {} excluded",
-        summary.downloaded, summary.failed, summary.skipped, summary.excluded
+        "{} downloaded, {} failed, {} skipped (finished in an earlier run), {} excluded, {} unchanged",
+        summary.downloaded, summary.failed, summary.skipped, summary.excluded, summary.unchanged
     );
     if summary.interrupted {
         println!("Interrupted. Run the same command again to resume.");

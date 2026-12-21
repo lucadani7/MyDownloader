@@ -13,6 +13,7 @@ use mydownloader::download::file_name_from_url;
 use mydownloader::events::{Reporter, Update};
 use mydownloader::filters::{parse_size, Filters};
 use mydownloader::http::{Client, Engine};
+use mydownloader::manifest::{self, is_sha256_hex};
 use mydownloader::polite::RetryPolicy;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -28,6 +29,8 @@ const MAX_LOG_LINES: usize = 1000;
 enum Msg {
     Update(Update),
     Finished(Result<Summary, String>),
+    /// The result of "Check saved files".
+    Checked(String),
 }
 
 /// Forwards engine updates to the UI thread and wakes it up to redraw.
@@ -78,6 +81,12 @@ struct App {
     limit_rate: String,
     /// Use our own HTTP/1.1 client instead of reqwest.
     native_engine: bool,
+    /// Only fetch what changed since the last download.
+    sync: bool,
+    /// Make the saved pages browsable offline when the crawl is done.
+    rewrite_links: bool,
+    /// The SHA-256 the first file must have. Not saved: it belongs to one download.
+    sha256: String,
     // run state
     state: RunState,
     tx: Sender<Msg>,
@@ -123,6 +132,8 @@ struct Settings {
     connections: usize,
     limit_rate: String,
     native_engine: bool,
+    sync: bool,
+    rewrite_links: bool,
 }
 
 impl Default for Settings {
@@ -142,6 +153,8 @@ impl Default for Settings {
             connections: 1,
             limit_rate: String::new(),
             native_engine: false,
+            sync: false,
+            rewrite_links: false,
         }
     }
 }
@@ -252,6 +265,9 @@ impl App {
             connections: settings.connections,
             limit_rate: settings.limit_rate.clone(),
             native_engine: settings.native_engine,
+            sync: settings.sync,
+            rewrite_links: settings.rewrite_links,
+            sha256: String::new(),
             state: RunState::Idle,
             tx,
             rx,
@@ -282,6 +298,8 @@ impl App {
             connections: self.connections,
             limit_rate: self.limit_rate.clone(),
             native_engine: self.native_engine,
+            sync: self.sync,
+            rewrite_links: self.rewrite_links,
         }
     }
 
@@ -321,6 +339,14 @@ impl App {
                 }
             },
         };
+        let expect_sha256 = match self.sha256.trim() {
+            "" => None,
+            text if is_sha256_hex(text) => Some(text.to_ascii_lowercase()),
+            _ => {
+                self.status = "A SHA-256 is 64 hexadecimal digits.".to_string();
+                return;
+            }
+        };
         let filters = match Filters::new(
             &pattern_lines(&self.include),
             &pattern_lines(&self.exclude),
@@ -347,6 +373,9 @@ impl App {
             filters,
             connections: self.connections,
             rate_limit,
+            sync: self.sync,
+            expect_sha256,
+            rewrite_links: self.rewrite_links,
         };
         self.fresh = false; // "start over" applies to one run only
         self.saved = 0;
@@ -376,6 +405,39 @@ impl App {
                 Err(e) => Err(format!("could not start the async runtime: {e}")),
             };
             let _ = tx.send(Msg::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Re-hashes the files of the output folder in the background.
+    fn check_files(&mut self, ctx: &egui::Context) {
+        let out = PathBuf::from(self.out.trim());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.status = "Checking saved files...".to_string();
+        std::thread::spawn(move || {
+            let text = match manifest::verify(&out) {
+                Ok(r) if r.checked == 0 => "No recorded files in this folder.".to_string(),
+                Ok(r) if r.is_clean() => format!("All {} saved files are intact.", r.checked),
+                Ok(r) => {
+                    let mut text = format!(
+                        "{} checked: {} ok, {} changed, {} missing.",
+                        r.checked,
+                        r.ok,
+                        r.changed.len(),
+                        r.missing.len()
+                    );
+                    for path in r.changed.iter().take(5) {
+                        text.push_str(&format!(" CHANGED {path}."));
+                    }
+                    for path in r.missing.iter().take(5) {
+                        text.push_str(&format!(" MISSING {path}."));
+                    }
+                    text
+                }
+                Err(e) => format!("Could not check the files: {e}"),
+            };
+            let _ = tx.send(Msg::Checked(text));
             ctx.request_repaint();
         });
     }
@@ -438,6 +500,10 @@ impl App {
                 self.active.retain(|a| a.url != url);
                 self.log_line(format!("skipped {url}: {reason}"));
             }
+            Update::Unchanged { url } => {
+                self.active.retain(|a| a.url != url);
+                self.log_line(format!("unchanged {url}"));
+            }
             Update::Notice { text } => {
                 self.log_line(format!("Note: {text}"));
             }
@@ -448,6 +514,10 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Update(update) => self.apply(update),
+                Msg::Checked(text) => {
+                    self.status = text.clone();
+                    self.log_line(text);
+                }
                 Msg::Finished(result) => {
                     self.state = RunState::Idle;
                     self.stop = None;
@@ -457,8 +527,8 @@ impl App {
                             "Paused. Press Start to resume where it stopped.".to_string()
                         }
                         Ok(s) => format!(
-                            "Finished: {} downloaded, {} failed, {} skipped, {} excluded.",
-                            s.downloaded, s.failed, s.skipped, s.excluded
+                            "Finished: {} downloaded, {} unchanged, {} failed, {} skipped, {} excluded.",
+                            s.downloaded, s.unchanged, s.failed, s.skipped, s.excluded
                         ),
                         Err(e) => format!("Error: {e}"),
                     };
@@ -515,6 +585,29 @@ impl App {
                             .desired_width(70.0),
                     );
                 });
+                ui.separator();
+                ui.checkbox(
+                    &mut self.sync,
+                    "Update an earlier download (fetch only what changed)",
+                )
+                .on_hover_text(
+                    "Asks the server about every file already saved here; unchanged \
+                         files are not downloaded again.",
+                );
+                ui.checkbox(&mut self.rewrite_links, "Make links work offline when done")
+                    .on_hover_text(
+                        "Points the links in the saved pages at the saved files, so the copy \
+                         can be browsed without internet.",
+                    );
+                ui.horizontal(|ui| {
+                    ui.label("Expected SHA-256 of the first file");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sha256)
+                            .hint_text("optional, 64 hex digits")
+                            .desired_width(300.0),
+                    );
+                });
+                ui.separator();
                 ui.checkbox(&mut self.native_engine, "Use the built-in HTTP client")
                     .on_hover_text(
                         "Our own HTTP/1.1 implementation instead of the reqwest library. \
@@ -568,6 +661,15 @@ impl App {
                 .clicked()
             {
                 self.pause();
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Check saved files"))
+                .on_hover_text(
+                    "Re-reads the saved files and compares them with their recorded SHA-256",
+                )
+                .clicked()
+            {
+                self.check_files(ctx);
             }
         });
         ui.add_space(6.0);
