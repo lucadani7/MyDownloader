@@ -1177,7 +1177,7 @@ mod tests {
             text,
             "GET http://example.com:8080/a/b?x=1 HTTP/1.1\r\nHost: example.com:8080\r\nUser-Agent: test/1\r\nAccept: */*\r\nProxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n"
         );
-        // an empty path still has a target, and an https request inside a tunnel is ordinary
+        // an empty path still has a target, and a https request inside a tunnel is ordinary
         let root = Url::parse("http://example.com").unwrap();
         let text = String::from_utf8(client.build_request(
             &Method::GET,

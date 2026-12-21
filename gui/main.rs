@@ -6,6 +6,7 @@
 //! the journal, so closing the window mid-download is safe too.
 
 mod icon;
+mod queue;
 
 use eframe::egui;
 use mydownloader::crawler::{crawl_with_cancel, Config, Summary};
@@ -15,8 +16,9 @@ use mydownloader::filters::{parse_size, Filters};
 use mydownloader::http::{Client, Engine};
 use mydownloader::manifest::{self, is_sha256_hex};
 use mydownloader::polite::RetryPolicy;
+use queue::{ItemState, Queue};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,6 +96,14 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     stop: Option<Arc<Notify>>,
+    // the queue of crawls to run one after another
+    queue: Queue,
+    /// Whether finishing one crawl should start the next one.
+    queue_running: bool,
+    /// The queue item being crawled right now.
+    current_item: Option<usize>,
+    /// Set when a queued crawl ended and the next one is due (needs the egui context).
+    advance_due: bool,
     // what to show
     active: Vec<Active>,
     log: Vec<String>,
@@ -136,6 +146,8 @@ struct Settings {
     native_engine: bool,
     sync: bool,
     rewrite_links: bool,
+    /// URLs still waiting in the queue.
+    queue: Vec<String>,
 }
 
 impl Default for Settings {
@@ -157,6 +169,7 @@ impl Default for Settings {
             native_engine: false,
             sync: false,
             rewrite_links: false,
+            queue: Vec::new(),
         }
     }
 }
@@ -228,6 +241,39 @@ fn human(bytes: u64) -> String {
     }
 }
 
+/// A desktop notification. Best effort: no notification service, or a refusal, is not an
+/// error worth showing, and the thread keeps the UI from waiting on the system.
+fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .summary(&title)
+            .body(&body)
+            .show();
+    });
+}
+
+/// The program that shows a folder in the file manager of the given OS.
+fn folder_opener(os: &str) -> &'static str {
+    match os {
+        "macos" => "open",
+        "windows" => "explorer",
+        _ => "xdg-open",
+    }
+}
+
+fn open_folder(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("{} does not exist yet.", dir.display()));
+    }
+    let program = folder_opener(std::env::consts::OS);
+    std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the folder with {program}: {e}"))
+}
+
 async fn run_crawl(
     url: Url,
     mut cfg: Config,
@@ -286,6 +332,10 @@ impl App {
             rewrite_links: settings.rewrite_links,
             sha256: String::new(),
             checksums: String::new(),
+            queue: Queue::from_urls(&settings.queue),
+            queue_running: false,
+            current_item: None,
+            advance_due: false,
             state: RunState::Idle,
             tx,
             rx,
@@ -318,6 +368,7 @@ impl App {
             native_engine: self.native_engine,
             sync: self.sync,
             rewrite_links: self.rewrite_links,
+            queue: self.queue.pending_urls(),
         }
     }
 
@@ -330,11 +381,18 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
-        let url = match Url::parse(self.url.trim()) {
+        let text = self.url.clone();
+        self.start_with(ctx, &text);
+    }
+
+    /// Starts a crawl of `url_text` with the current settings. Returns false, with the
+    /// reason in the status line, when something in the settings is not valid.
+    fn start_with(&mut self, ctx: &egui::Context, url_text: &str) -> bool {
+        let url = match Url::parse(url_text.trim()) {
             Ok(u) if matches!(u.scheme(), "http" | "https") => u,
             _ => {
                 self.status = "Please enter a valid http:// or https:// URL.".to_string();
-                return;
+                return false;
             }
         };
         let max_size = match self.max_size.trim() {
@@ -343,7 +401,7 @@ impl App {
                 Ok(bytes) => Some(bytes),
                 Err(e) => {
                     self.status = e;
-                    return;
+                    return false;
                 }
             },
         };
@@ -353,7 +411,7 @@ impl App {
                 Ok(bytes) => Some(bytes),
                 Err(e) => {
                     self.status = e;
-                    return;
+                    return false;
                 }
             },
         };
@@ -362,7 +420,7 @@ impl App {
             text if is_sha256_hex(text) => Some(text.to_ascii_lowercase()),
             _ => {
                 self.status = "A SHA-256 is 64 hexadecimal digits.".to_string();
-                return;
+                return false;
             }
         };
         let filters = match Filters::new(
@@ -373,7 +431,7 @@ impl App {
             Ok(filters) => filters,
             Err(e) => {
                 self.status = format!("{e:#}");
-                return;
+                return false;
             }
         };
         let cfg = Config {
@@ -434,6 +492,74 @@ impl App {
             let _ = tx.send(Msg::Finished(result));
             ctx.request_repaint();
         });
+        true
+    }
+
+    fn valid_url(text: &str) -> bool {
+        matches!(Url::parse(text.trim()), Ok(u) if matches!(u.scheme(), "http" | "https"))
+    }
+
+    fn add_to_queue(&mut self) {
+        let text = self.url.trim().to_string();
+        if !Self::valid_url(&text) {
+            self.status = "Please enter a valid http:// or https:// URL.".to_string();
+        } else if self.queue.add(&text) {
+            self.status = format!("Queued ({} waiting).", self.queue.waiting_count());
+        } else {
+            self.status = "That URL is already in the queue.".to_string();
+        }
+    }
+
+    fn start_queue(&mut self, ctx: &egui::Context) {
+        self.queue_running = true;
+        self.advance_queue(ctx);
+    }
+
+    /// Starts the next waiting item, or ends the queue when none is left.
+    fn advance_queue(&mut self, ctx: &egui::Context) {
+        if !self.queue_running || self.state != RunState::Idle {
+            return;
+        }
+        while let Some(index) = self.queue.next_waiting() {
+            let url = self.queue.items()[index].url.clone();
+            if !Self::valid_url(&url) {
+                self.queue
+                    .set_state(index, ItemState::Failed("not a valid URL".to_string()));
+                continue;
+            }
+            if self.start_with(ctx, &url) {
+                self.queue.set_state(index, ItemState::Running);
+                self.current_item = Some(index);
+                self.log_line(format!("Queue: starting {url}"));
+            } else {
+                // a setting is wrong: stop here and leave the item waiting
+                self.queue_running = false;
+            }
+            return;
+        }
+        self.queue_running = false;
+        self.status = "The queue is finished.".to_string();
+        self.log_line(self.status.clone());
+        notify("MyDownloader", "The queue is finished.");
+    }
+
+    /// Records how the running crawl ended and decides whether the queue goes on.
+    fn finish_item(&mut self, result: &Result<Summary, String>) {
+        let interrupted = matches!(result, Ok(s) if s.interrupted);
+        if let Some(index) = self.current_item.take() {
+            let state = match result {
+                _ if interrupted => ItemState::Waiting,
+                Ok(s) if s.failed > 0 => ItemState::Failed(format!("{} files failed", s.failed)),
+                Ok(_) => ItemState::Done,
+                Err(e) => ItemState::Failed(e.clone()),
+            };
+            self.queue.set_state(index, state);
+        }
+        if interrupted {
+            self.queue_running = false;
+        } else if self.queue_running {
+            self.advance_due = true;
+        }
     }
 
     /// Re-hashes the files of the output folder in the background.
@@ -546,6 +672,9 @@ impl App {
                     self.log_line(text);
                 }
                 Msg::Finished(result) => {
+                    self.finish_item(&result);
+                    let in_queue = self.queue_running;
+                    let interrupted = matches!(&result, Ok(s) if s.interrupted);
                     self.state = RunState::Idle;
                     self.stop = None;
                     self.active.clear();
@@ -560,9 +689,99 @@ impl App {
                         Err(e) => format!("Error: {e}"),
                     };
                     self.log_line(self.status.clone());
+                    if !in_queue && !interrupted {
+                        notify("MyDownloader", &self.status);
+                    }
                 }
             }
         }
+    }
+
+    fn open_output_folder(&mut self) {
+        let dir = PathBuf::from(self.out.trim());
+        self.status = match open_folder(&dir) {
+            Ok(()) => format!("Opened {}", dir.display()),
+            Err(e) => e,
+        };
+    }
+
+    fn queue_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let title = format!("Queue ({} waiting)", self.queue.waiting_count());
+        ui.collapsing(title, |ui| {
+            let idle = self.state == RunState::Idle;
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Add URL above")
+                    .on_hover_text("Queued crawls run one after another with the settings above")
+                    .clicked()
+                {
+                    self.add_to_queue();
+                }
+                if ui
+                    .add_enabled(
+                        idle && self.queue.waiting_count() > 0,
+                        egui::Button::new("Run queue"),
+                    )
+                    .clicked()
+                {
+                    self.start_queue(ctx);
+                }
+                if ui
+                    .add_enabled(
+                        self.queue.has_finished(),
+                        egui::Button::new("Clear finished"),
+                    )
+                    .clicked()
+                {
+                    self.queue.clear_finished();
+                }
+            });
+            if self.queue.is_empty() {
+                ui.weak("The queue is empty.");
+            }
+            let mut remove = None;
+            let mut up = None;
+            let mut down = None;
+            ui.push_id("queue_list", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for (i, item) in self.queue.items().iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let (mark, detail) = match &item.state {
+                                    ItemState::Waiting => ("…", String::new()),
+                                    ItemState::Running => ("▶", String::new()),
+                                    ItemState::Done => ("✔", String::new()),
+                                    ItemState::Failed(e) => ("✘", e.clone()),
+                                };
+                                ui.label(mark);
+                                let label = ui.label(&item.url);
+                                if !detail.is_empty() {
+                                    label.on_hover_text(detail);
+                                }
+                                if ui.small_button("↑").clicked() {
+                                    up = Some(i);
+                                }
+                                if ui.small_button("↓").clicked() {
+                                    down = Some(i);
+                                }
+                                if ui.small_button("✕").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        }
+                    });
+            });
+            if let Some(i) = up {
+                self.queue.move_up(i);
+            }
+            if let Some(i) = down {
+                self.queue.move_down(i);
+            }
+            if let Some(i) = remove {
+                self.queue.remove(i);
+            }
+        });
     }
 
     fn controls_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -710,7 +929,15 @@ impl App {
             {
                 self.check_files(ctx);
             }
+            if ui
+                .button("Open folder")
+                .on_hover_text("Shows the folder the files are saved to")
+                .clicked()
+            {
+                self.open_output_folder();
+            }
         });
+        self.queue_ui(ui, ctx);
         ui.add_space(6.0);
     }
 
@@ -766,6 +993,9 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages();
+        if std::mem::take(&mut self.advance_due) {
+            self.advance_queue(ctx);
+        }
 
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
             self.controls_ui(ui, ctx);
@@ -808,4 +1038,32 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(App::new()))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_opener_per_os() {
+        assert_eq!(folder_opener("macos"), "open");
+        assert_eq!(folder_opener("windows"), "explorer");
+        assert_eq!(folder_opener("linux"), "xdg-open");
+        assert_eq!(folder_opener("freebsd"), "xdg-open");
+    }
+
+    #[test]
+    fn a_missing_folder_is_reported_not_opened() {
+        let err = open_folder(Path::new("/definitely/not/here")).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn only_http_urls_can_be_queued() {
+        assert!(App::valid_url(" https://example.com/a "));
+        assert!(App::valid_url("http://localhost:8080/"));
+        assert!(!App::valid_url("ftp://example.com/"));
+        assert!(!App::valid_url("example.com"));
+        assert!(!App::valid_url(""));
+    }
 }

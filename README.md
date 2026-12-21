@@ -105,6 +105,13 @@ largest file size such as `20M`; they work as described in [Being polite to serv
 The app remembers its settings between launches (in the system config folder,
 as `MyDownloader/settings.json`).
 
+**Queue.** Under **Queue**, **Add URL above** puts the URL in a list; **Run queue** crawls the
+waiting URLs one after another with the current settings (use ↑ ↓ ✕ to reorder or remove).
+A crawl that fails is marked ✘ and the queue goes on; **Pause** stops the queue, and **Run queue**
+continues where it stopped. The waiting URLs are remembered between launches. When a crawl or the
+whole queue ends, the app shows a desktop notification (if the system has a notification service;
+otherwise nothing happens). **Open folder** shows the save folder in the file manager.
+
 ### Faster downloads
 
 With `-c 4` a big file is fetched over four connections at once. First a `HEAD` request asks for the
@@ -279,6 +286,7 @@ src/rewrite.rs    links in saved pages and style sheets -> relative paths
 src/events.rs     progress events (Reporter trait)
 src/main.rs       command-line front end
 gui/main.rs       egui desktop app
+gui/queue.rs      the crawl queue (no UI, unit-tested)
 ```
 
 The engine only reports progress through the `Reporter` trait in `src/events.rs`; the command line

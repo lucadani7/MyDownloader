@@ -28,13 +28,14 @@ url = { version = "2", features = ["serde"] }
 # Only needed for the GUI (cargo run --features gui --bin mydownloader-gui)
 eframe = { version = "0.29", optional = true }
 rfd = { version = "0.15", optional = true }
+notify-rust = { version = "4", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 
 [features]
-gui = ["dep:eframe", "dep:rfd"]
+gui = ["dep:eframe", "dep:rfd", "dep:notify-rust"]
 
 [[bin]]
 name = "mydownloader"
