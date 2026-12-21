@@ -1,5 +1,5 @@
 //! Being polite to servers: retrying temporary failures with exponential backoff, honoring
-//! `Retry-After`, and spacing out requests to the same host.
+//! `Retry-After`, spacing out requests to the same host, and limiting download speed.
 
 use reqwest::header::{self, HeaderMap};
 use reqwest::StatusCode;
@@ -174,6 +174,57 @@ impl Pacer {
     }
 }
 
+struct Bucket {
+    /// Bytes that may be sent right now; negative while a debt is being paid off.
+    tokens: f64,
+    updated: Instant,
+}
+
+/// A token bucket that limits how many bytes per second are received, summed over every
+/// download that shares it. Cheap to clone; all clones share one bucket.
+#[derive(Clone)]
+pub struct RateLimiter {
+    bucket: Arc<Mutex<Bucket>>,
+    bytes_per_second: f64,
+    /// The most that may be sent at once after a quiet moment (a tenth of a second's worth).
+    burst: f64,
+}
+
+impl RateLimiter {
+    pub fn new(bytes_per_second: u64) -> Self {
+        let rate = bytes_per_second.max(1) as f64;
+        let burst = (rate / 10.0).max(1.0);
+        RateLimiter {
+            bucket: Arc::new(Mutex::new(Bucket {
+                tokens: burst,
+                updated: Instant::now(),
+            })),
+            bytes_per_second: rate,
+            burst,
+        }
+    }
+
+    /// Waits until `bytes` more bytes may be written. A chunk bigger than the burst is not
+    /// refused: it goes through and the following ones wait for it.
+    pub async fn acquire(&self, bytes: u64) {
+        let wait = {
+            let mut bucket = self.bucket.lock().unwrap();
+            let now = Instant::now();
+            let earned = now.duration_since(bucket.updated).as_secs_f64() * self.bytes_per_second;
+            bucket.tokens = (bucket.tokens + earned).min(self.burst) - bytes as f64;
+            bucket.updated = now;
+            if bucket.tokens < 0.0 {
+                Duration::from_secs_f64(-bucket.tokens / self.bytes_per_second)
+            } else {
+                Duration::ZERO
+            }
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +287,28 @@ mod tests {
         let other = Instant::now();
         pacer.wait("b.test").await;
         assert!(other.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_lets_a_burst_through_then_paces() {
+        // 100 000 bytes/s: a burst of 10 000 bytes is free, every further 10 000 costs 0.1 s
+        let limiter = RateLimiter::new(100_000);
+        let start = Instant::now();
+        limiter.acquire(10_000).await;
+        assert!(start.elapsed() < Duration::from_millis(50));
+        limiter.acquire(10_000).await;
+        limiter.acquire(10_000).await;
+        assert!(start.elapsed() >= Duration::from_millis(190));
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_is_shared_between_clones() {
+        let limiter = RateLimiter::new(100_000);
+        let other = limiter.clone();
+        let start = Instant::now();
+        limiter.acquire(10_000).await;
+        other.acquire(10_000).await; // draws on the same bucket, so it has to wait
+        assert!(start.elapsed() >= Duration::from_millis(90));
     }
 
     #[tokio::test]

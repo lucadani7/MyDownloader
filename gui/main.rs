@@ -70,6 +70,9 @@ struct App {
     exclude: String,
     /// For example `20M`; empty means no limit.
     max_size: String,
+    connections: usize,
+    /// Bytes per second, for example `2M`; empty means no limit.
+    limit_rate: String,
     // run state
     state: RunState,
     tx: Sender<Msg>,
@@ -112,6 +115,8 @@ struct Settings {
     include: String,
     exclude: String,
     max_size: String,
+    connections: usize,
+    limit_rate: String,
 }
 
 impl Default for Settings {
@@ -128,6 +133,8 @@ impl Default for Settings {
             include: String::new(),
             exclude: String::new(),
             max_size: String::new(),
+            connections: 1,
+            limit_rate: String::new(),
         }
     }
 }
@@ -156,6 +163,7 @@ fn load_settings() -> Settings {
     settings.depth = settings.depth.min(10);
     settings.jobs = settings.jobs.clamp(1, 16);
     settings.retries = settings.retries.min(10);
+    settings.connections = settings.connections.clamp(1, 8);
     settings.delay_ms = settings.delay_ms.min(60_000);
     if settings.out.trim().is_empty() {
         settings.out = default_out_dir();
@@ -232,6 +240,8 @@ impl App {
             include: settings.include.clone(),
             exclude: settings.exclude.clone(),
             max_size: settings.max_size.clone(),
+            connections: settings.connections,
+            limit_rate: settings.limit_rate.clone(),
             state: RunState::Idle,
             tx,
             rx,
@@ -259,6 +269,8 @@ impl App {
             include: self.include.clone(),
             exclude: self.exclude.clone(),
             max_size: self.max_size.clone(),
+            connections: self.connections,
+            limit_rate: self.limit_rate.clone(),
         }
     }
 
@@ -279,6 +291,16 @@ impl App {
             }
         };
         let max_size = match self.max_size.trim() {
+            "" => None,
+            text => match parse_size(text) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            },
+        };
+        let rate_limit = match self.limit_rate.trim() {
             "" => None,
             text => match parse_size(text) {
                 Ok(bytes) => Some(bytes),
@@ -312,6 +334,8 @@ impl App {
             delay: Duration::from_millis(self.delay_ms),
             respect_robots: self.respect_robots,
             filters,
+            connections: self.connections,
+            rate_limit,
         };
         self.fresh = false; // "start over" applies to one run only
         self.saved = 0;
@@ -460,7 +484,18 @@ impl App {
                 ui.checkbox(&mut self.any_host, "Follow links found on other sites");
                 ui.checkbox(&mut self.fresh, "Start over (ignore saved progress)");
             });
-            ui.collapsing("Politeness and filters", |ui| {
+            ui.collapsing("Speed, politeness and filters", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Connections per file")
+                        .on_hover_text("More than 1 fetches big files in parallel segments");
+                    ui.add(egui::DragValue::new(&mut self.connections).range(1..=8));
+                    ui.label("Speed limit (per second)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.limit_rate)
+                            .hint_text("e.g. 2M")
+                            .desired_width(70.0),
+                    );
+                });
                 ui.horizontal(|ui| {
                     ui.label("Retries");
                     ui.add(egui::DragValue::new(&mut self.retries).range(0..=10));

@@ -40,6 +40,8 @@ cargo run --release -- <URL> [options]
 | `--include <REGEX>` | none | Only follow and download URLs that match (repeatable) |
 | `--exclude <REGEX>` | none | Skip URLs that match (repeatable) |
 | `--max-size <SIZE>` | none | Skip files larger than this, e.g. `500K`, `20M`, `1G` |
+| `-c, --connections <N>` | `1` | Fetch big files over N connections at once |
+| `--limit-rate <SIZE>` | none | Cap the total download speed per second, e.g. `500K`, `2M` |
 
 Examples:
 
@@ -76,11 +78,31 @@ cargo run --release --features gui --bin mydownloader-gui
 
 Enter a URL, pick the folder with **Browse**, choose depth and parallelism, then press
 **Start / Resume**. **Pause** stops the crawl; **Start / Resume** on the same URL and folder
-continues it. Under **Politeness and filters** you can set the number of retries, a pause between requests,
+continues it. Under **Speed, politeness and filters** you can set the connections per file, a speed limit such as `2M`, the number of retries, a pause between requests,
 whether `robots.txt` is honored, include/exclude patterns (one regular expression per line) and a
 largest file size such as `20M`; they work as described in [Being polite to servers](#being-polite-to-servers).
 The app remembers its settings between launches (in the system config folder,
 as `MyDownloader/settings.json`).
+
+### Faster downloads
+
+With `-c 4` a big file is fetched over four connections at once. First a `HEAD` request asks for the
+size and whether the server accepts byte ranges; the file is then cut into equal segments, and every
+segment is requested with its own `Range: bytes=START-END` and written at its place in `<name>.part`.
+It is used only when it can work, and otherwise the file is fetched over one connection as usual:
+
+- the server must send `Accept-Ranges: bytes` and a `Content-Length`;
+- the file must be at least two segments long (a segment is at least 1 MiB);
+- if a server answers a range request with the whole file, the download starts over the plain way.
+
+Resuming is per segment. How much of each segment is safely on disk is kept in
+`<name>.part.segs`, so after Ctrl+C or a crash only the missing parts are requested. The saved state is
+used only if the file still has the same size and validator (a strong `ETag`, else `Last-Modified`).
+A saved segmented download is continued even if you later run without `-c`.
+
+`--limit-rate 2M` caps the **total** speed with a token bucket, however many downloads and connections
+run at once. It also works with a single connection. More connections are not always kinder to a server:
+the default stays at one.
 
 ### Being polite to servers
 
@@ -137,7 +159,8 @@ It supports `Range`, `If-Range` and `416`, and can cut a connection in the middl
 src/download.rs   streaming download with resume
 src/crawler.rs    breadth-first, depth-limited crawler
 src/extract.rs    link extraction from HTML
-src/polite.rs     retry policy, Retry-After, per-host pacing
+src/segmented.rs  parallel segments with per-segment resume
+src/polite.rs     retry policy, Retry-After, per-host pacing, speed limit
 src/robots.rs     robots.txt parsing and cache
 src/filters.rs    include/exclude patterns and size limit
 src/journal.rs    crawl journal
@@ -152,6 +175,8 @@ and the desktop app are thin front ends on top of it.
 ## Limitations
 
 - Retries use plain exponential backoff, without random jitter.
+- A segmented download needs a server that answers `HEAD`; for the others the file is fetched over one connection.
+- The speed limit counts the bytes of the downloaded files; HTTP headers and `HEAD` or `robots.txt` requests are not counted.
 - Links created by JavaScript are not seen, and links inside the downloaded pages are not rewritten for offline browsing.
 - Two URLs that map to the same local file are downloaded once.
 

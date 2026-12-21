@@ -63,6 +63,14 @@ struct Args {
     /// Skip files larger than this, for example 500K, 20M or 1G
     #[arg(long, value_parser = parse_size)]
     max_size: Option<u64>,
+
+    /// Connections per file: with 2 or more, big files are fetched in parallel segments
+    #[arg(short, long, default_value_t = 1)]
+    connections: usize,
+
+    /// Limit the total download speed, in bytes per second, for example 500K or 2M
+    #[arg(long, value_parser = parse_size)]
+    limit_rate: Option<u64>,
 }
 
 /// Shows engine updates as progress bars plus one `saved ...` line per finished file.
@@ -170,6 +178,8 @@ async fn main() -> Result<()> {
         delay: Duration::from_millis(args.delay_ms),
         respect_robots: !args.ignore_robots,
         filters,
+        connections: args.connections.max(1),
+        rate_limit: args.limit_rate,
     };
     let reporter = CliReporter::new();
 

@@ -7,11 +7,15 @@
 //!   - 200 OK              -> file changed / server ignores Range -> start over
 //!   - 416                 -> .part is already complete -> finalize
 //!
-//! Temporary failures (5xx, 429, dropped connections) are retried with exponential backoff,
+//! With `FetchOptions::connections` above 1 a big file is fetched in parallel segments
+//! (see `segmented`). Temporary failures (5xx, 429, dropped connections) are retried with exponential backoff,
 //! honoring `Retry-After`; a retry after a dropped connection resumes from the bytes received.
 
 use crate::events::{NoReporter, Reporter, Update};
-use crate::polite::{describe, is_retryable_status, retry_after, Pacer, RetryPolicy, Transient};
+use crate::polite::{
+    describe, is_retryable_status, retry_after, Pacer, RateLimiter, RetryPolicy, Transient,
+};
+use crate::segmented;
 use anyhow::{bail, Result};
 use futures_util::StreamExt;
 use reqwest::header::{self, HeaderMap};
@@ -90,7 +94,7 @@ pub fn file_name_from_url(url: &Url) -> String {
 }
 
 /// ETag takes priority; otherwise fall back to Last-Modified.
-fn validator(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn validator(headers: &HeaderMap) -> Option<String> {
     for name in [header::ETAG, header::LAST_MODIFIED] {
         if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
             return Some(v.to_string());
@@ -122,6 +126,14 @@ pub struct FetchOptions {
     pub pacer: Pacer,
     /// Files announced as larger than this many bytes are refused.
     pub max_size: Option<u64>,
+    /// Connections to use for one file. With 2 or more, a file that is big enough and comes
+    /// from a server that accepts ranges is fetched in segments, in parallel (see
+    /// [`crate::segmented`]).
+    pub connections: usize,
+    /// Files smaller than this many bytes per segment are not segmented.
+    pub min_segment_size: u64,
+    /// Limits the total download speed, whatever the number of downloads sharing it.
+    pub rate_limit: Option<RateLimiter>,
 }
 
 impl Default for FetchOptions {
@@ -130,6 +142,9 @@ impl Default for FetchOptions {
             retry: RetryPolicy::none(),
             pacer: Pacer::default(),
             max_size: None,
+            connections: 1,
+            min_segment_size: 1 << 20,
+            rate_limit: None,
         }
     }
 }
@@ -208,6 +223,13 @@ async fn fetch_once(
     opts: &FetchOptions,
 ) -> Result<Fetched> {
     let name = file_name_from_url(url);
+    // Several connections, if asked for and possible; otherwise (or to continue a download
+    // started over one connection) the plain way below
+    if let Some(fetched) = segmented::try_fetch(client, url, out_dir, &name, reporter, opts).await?
+    {
+        return Ok(fetched);
+    }
+
     let final_path = out_dir.join(&name);
     let part_path = out_dir.join(format!("{name}.part"));
     let meta_path = out_dir.join(format!("{name}.part.meta"));
@@ -316,6 +338,9 @@ async fn fetch_once(
                 ));
             }
         };
+        if let Some(limiter) = &opts.rate_limit {
+            limiter.acquire(chunk.len() as u64).await;
+        }
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
         if last_report.elapsed() >= REPORT_EVERY {

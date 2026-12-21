@@ -1,7 +1,8 @@
 //! Minimal hand-written HTTP/1.1 test server.
 //!
 //! Serves one resource at any path (except `/missing*`, which returns 404) and supports:
-//!   - `Range: bytes=N-` -> 206 Partial Content (or 416 if N is past the end)
+//!   - `Range: bytes=N-` and `bytes=N-M` -> 206 Partial Content (or 416 if N is past the end)
+//!   - `HEAD` (headers only, with the Content-Length of the full body)
 //!   - `If-Range: <etag>` -> if it does not match, ignore Range and send the full body (200)
 //!   - simulating a connection that dies mid-body (first response only)
 //!   - turning Range support off entirely
@@ -20,6 +21,7 @@ use url::Url;
 
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
+    pub method: String,
     pub path: String,
     pub range: Option<String>,
     pub if_range: Option<String>,
@@ -116,6 +118,13 @@ impl TestServer {
         );
     }
 
+    /// Replaces the served file (and its ETag), as if it changed on the server.
+    pub fn set_body(&self, body: Vec<u8>, etag: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.body = body;
+        st.etag = etag.to_string();
+    }
+
     pub fn set_support_range(&self, on: bool) {
         self.state.lock().unwrap().support_range = on;
     }
@@ -143,15 +152,24 @@ struct Plan {
     cut_after: Option<usize>,
 }
 
-fn parse_range_start(value: &str) -> Option<usize> {
-    value
-        .strip_prefix("bytes=")?
-        .strip_suffix('-')?
-        .parse()
-        .ok()
+/// `bytes=N-` or `bytes=N-M` -> (N, M)
+fn parse_range(value: &str) -> Option<(usize, Option<usize>)> {
+    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+    let end = if end.is_empty() {
+        None
+    } else {
+        Some(end.parse().ok()?)
+    };
+    Some((start.parse().ok()?, end))
 }
 
-fn build_response(st: &mut State, path: &str, range: Option<&str>, if_range: Option<&str>) -> Plan {
+fn build_response(
+    st: &mut State,
+    path: &str,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    is_head: bool,
+) -> Plan {
     if let Some(failure) = st.failures.get_mut(path) {
         if failure.remaining > 0 {
             failure.remaining -= 1;
@@ -195,20 +213,29 @@ fn build_response(st: &mut State, path: &str, range: Option<&str>, if_range: Opt
         ),
     ];
 
-    // Which start offset (if any) do we honor?
-    let mut start = if st.support_range {
-        range.and_then(parse_range_start)
+    // Which range (if any) do we honor?
+    let mut wanted = if st.support_range {
+        range.and_then(parse_range)
     } else {
         None
     };
     if let Some(v) = if_range {
         if v != st.etag {
-            start = None; // validator mismatch: send the whole (new) file
+            wanted = None; // validator mismatch: send the whole (new) file
         }
     }
 
-    match start {
-        Some(s) if s >= total => {
+    // a HEAD request must not use up the "cut the first response" setting
+    let cut_setting = |st: &mut State, len: usize| {
+        if is_head {
+            None
+        } else {
+            st.interrupt_first_at.take().filter(|&n| n < len)
+        }
+    };
+
+    match wanted {
+        Some((s, _)) if s >= total => {
             headers.push(("Content-Range".to_string(), format!("bytes */{total}")));
             Plan {
                 status: "416 Range Not Satisfiable",
@@ -217,13 +244,14 @@ fn build_response(st: &mut State, path: &str, range: Option<&str>, if_range: Opt
                 cut_after: None,
             }
         }
-        Some(s) => {
+        Some((s, e)) => {
+            let e = e.map_or(total - 1, |e| e.min(total - 1));
             headers.push((
                 "Content-Range".to_string(),
-                format!("bytes {}-{}/{}", s, total - 1, total),
+                format!("bytes {s}-{e}/{total}"),
             ));
-            let body = st.body[s..].to_vec();
-            let cut_after = st.interrupt_first_at.take().filter(|&n| n < body.len());
+            let body = st.body[s..=e].to_vec();
+            let cut_after = cut_setting(st, body.len());
             Plan {
                 status: "206 Partial Content",
                 headers,
@@ -233,7 +261,7 @@ fn build_response(st: &mut State, path: &str, range: Option<&str>, if_range: Opt
         }
         None => {
             let body = st.body.clone();
-            let cut_after = st.interrupt_first_at.take().filter(|&n| n < body.len());
+            let cut_after = cut_setting(st, body.len());
             Plan {
                 status: "200 OK",
                 headers,
@@ -261,11 +289,10 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
 
     let head = String::from_utf8_lossy(&buf).to_string();
     let mut lines = head.split("\r\n");
-    let path = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .to_string();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
 
     let (mut range, mut if_range) = (None, None);
     for line in lines {
@@ -282,12 +309,19 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
     let plan = {
         let mut st = state.lock().unwrap();
         st.requests.push(RecordedRequest {
+            method: method.clone(),
             path: path.clone(),
             range: range.clone(),
             if_range: if_range.clone(),
             at: std::time::Instant::now(),
         });
-        build_response(&mut st, &path, range.as_deref(), if_range.as_deref())
+        build_response(
+            &mut st,
+            &path,
+            range.as_deref(),
+            if_range.as_deref(),
+            method == "HEAD",
+        )
     };
 
     let mut out = format!("HTTP/1.1 {}\r\n", plan.status);
@@ -300,7 +334,12 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
     ));
     stream.write_all(out.as_bytes()).await?;
 
-    let to_send = plan.cut_after.unwrap_or(plan.body.len());
+    // a HEAD response carries the headers (with the full Content-Length) but no body
+    let to_send = if method == "HEAD" {
+        0
+    } else {
+        plan.cut_after.unwrap_or(plan.body.len())
+    };
     stream.write_all(&plan.body[..to_send]).await?;
     stream.flush().await?;
     stream.shutdown().await?; // with cut_after this closes early: the client sees a truncated body

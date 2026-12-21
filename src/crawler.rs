@@ -7,6 +7,9 @@
 //! Unless `any_host` is set, links are only *expanded* (parsed for further links) on the
 //! start host. Files linked from there are still downloaded, wherever they live.
 //!
+//! Speed: `connections` above 1 fetches big files in parallel segments, and `rate_limit`
+//! caps the total download speed.
+//!
 //! Politeness: robots.txt is honored (unless `respect_robots` is off), requests to one host
 //! can be spaced out (`delay`), temporary failures are retried (`retry`), and `filters`
 //! skip URLs by pattern or files by size. Skipped URLs are counted in `Summary::excluded`.
@@ -23,7 +26,7 @@ use crate::events::{Reporter, Update};
 use crate::extract::extract_links;
 use crate::filters::Filters;
 use crate::journal::{self, Event, Journal};
-use crate::polite::{Pacer, RetryPolicy};
+use crate::polite::{Pacer, RateLimiter, RetryPolicy};
 use crate::robots::RobotsCache;
 use anyhow::Result;
 use futures_util::stream::{self, StreamExt};
@@ -56,6 +59,10 @@ pub struct Config {
     pub respect_robots: bool,
     /// Which URLs and which file sizes are accepted.
     pub filters: Filters,
+    /// Connections used for one big file (1 = a single connection).
+    pub connections: usize,
+    /// Limit for the total download speed, in bytes per second.
+    pub rate_limit: Option<u64>,
 }
 
 impl Default for Config {
@@ -70,6 +77,8 @@ impl Default for Config {
             delay: Duration::ZERO,
             respect_robots: true,
             filters: Filters::default(),
+            connections: 1,
+            rate_limit: None,
         }
     }
 }
@@ -272,6 +281,9 @@ where
         retry: cfg.retry.clone(),
         pacer: Pacer::new(cfg.delay),
         max_size: cfg.filters.max_size,
+        connections: cfg.connections,
+        rate_limit: cfg.rate_limit.map(RateLimiter::new),
+        ..FetchOptions::default()
     };
     let robots = RobotsCache::default();
     let ctx = Ctx {

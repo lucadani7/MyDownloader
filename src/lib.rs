@@ -10,3 +10,4 @@ pub mod filters;
 pub mod journal;
 pub mod polite;
 pub mod robots;
+pub mod segmented;

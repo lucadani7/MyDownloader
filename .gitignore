@@ -2,5 +2,6 @@
 /downloads
 *.part
 *.part.meta
+*.part.segs*
 .idea/
 /100MB.zip
