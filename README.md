@@ -2,15 +2,56 @@
 
 [![CI](https://github.com/lucadani7/MyDownloader/actions/workflows/ci.yml/badge.svg)](https://github.com/lucadani7/MyDownloader/actions/workflows/ci.yml)
 
-Downloads the files found at a URL over HTTP, follows links to a chosen depth, and picks up
-where it left off when interrupted. Written in Rust, with a command-line tool and a small
-desktop app.
+**Download a file, or a whole web page with everything it links to, and never lose progress when
+something goes wrong.**
 
-- **Any URL**: a single file, or a web page together with the files it links to.
-- **Depth control**: follow links 0, 1, 2... levels from the start URL.
-- **Resumable**: an interrupted file continues from the last byte received (HTTP `Range`), and an
-  interrupted crawl continues from the last finished URL.
-- **Parallel**: several downloads at once, with a progress bar per file.
+## What is this?
+
+Say a web page offers 200 PDFs, or a gallery of 500 pictures, or a few huge files. Saving them one by
+one means 700 clicks, and if your connection drops at 90% of a 2 GB file, a browser usually makes you
+start over.
+
+MyDownloader does it for you. You paste the link, press **Start**, and it finds the files, saves them in
+a folder you choose and shows the progress. If the connection drops, the laptop goes to sleep or you
+close the window, press **Start** again and it continues **from where it stopped**, not from zero.
+
+It comes as a desktop app (windows and buttons, no terminal needed) and as a command-line program for
+people who like scripts. Both do the same thing.
+
+## What can it do?
+
+- **Download a page and what it links to.** You choose how far to follow links: only this page,
+  one step further, two steps, and so on (*Depth*).
+- **Pick up where it left off.** After an interruption it asks the server for the missing part only.
+  If the file changed on the server in the meantime, it starts that file again instead of gluing two
+  versions together.
+- **Several downloads at once**, and big files split into parts fetched in parallel, with a
+  progress bar for each file.
+- **Retry on its own** when a server is busy or a connection hiccups, waiting a little longer each time.
+- **Be polite to websites.** It respects the site's `robots.txt` (the notes a site leaves for robots), can
+  pause between requests and can limit its speed, so it does not hammer small servers.
+- **Choose what to get.** Only certain kinds of files, skip some addresses, ignore files above a size.
+- **A queue.** Add several links and let it do them one after another; it tells you when it is done.
+- **Check that nothing is damaged.** It records a fingerprint (SHA-256) of every file, can compare it
+  with a list published by the site, and can re-check your folder later.
+- **Keep a copy up to date.** On the next run it downloads only what changed, and it can fix the links
+  in saved pages so the copy opens without internet.
+
+## Get started
+
+1. Download the version for your system from the
+   [Releases page](https://github.com/lucadani7/MyDownloader/releases) (see [Install](#install)
+   for the first-start message that macOS and Windows show).
+2. Open **MyDownloader**, paste a link into **URL**, and choose the folder in **Save to**.
+3. Press **Start / Resume**. To stop, press **Pause**; to continue later, press **Start / Resume** again.
+
+![The MyDownloader window](docs/screenshot.png)
+
+## What it does not do
+
+It does not run the JavaScript of a page, so links that only appear after a script runs are not seen.
+It does not sign in to websites, and it does not download streaming video. It also leaves alone what a
+site's `robots.txt` asks robots not to touch (you can switch that off, but only do it for sites you own).
 
 ## Install
 
