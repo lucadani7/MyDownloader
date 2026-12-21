@@ -1,5 +1,7 @@
 # MyDownloader
 
+[![CI](https://github.com/lucadani7/MyDownloader/actions/workflows/ci.yml/badge.svg)](https://github.com/lucadani7/MyDownloader/actions/workflows/ci.yml)
+
 Downloads the files found at a URL over HTTP, follows links to a chosen depth, and picks up
 where it left off when interrupted. Written in Rust, with a command-line tool and a small
 desktop app.
