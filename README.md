@@ -88,6 +88,9 @@ name, the other gets a short tag from its URL (`a_b-1f2e3d4c.txt`), and a note s
 `/index.html` are the same file and are downloaded once. With `--rewrite-links` the links to such
 files are written percent-encoded (`Raport%20final.pdf`), so a browser finds them.
 
+*Upgrading:* before the names were made readable, `Raport%20final.pdf` was saved as `Raport_20final.pdf`. A
+download made that way is fetched again under the new name by the next run (the old file stays on disk).
+
 ## Desktop app
 
 ```
@@ -290,8 +293,6 @@ and the desktop app are thin front ends on top of it.
 - Links created by JavaScript are not seen (that would take a real browser).
 - Files whose names would clash (only in a character a file system refuses, or only in letter case)
   are told apart by a tag, so those names are less readable; `/` and `/index.html` are one file.
-- Names changed in this version for URLs with spaces, `%XX` escapes or other symbols: a download made
-  with an earlier version is fetched again under the new name (the old file stays on disk).
 - The `native` engine speaks HTTP/1.1 only, and only `http://` proxies; SOCKS and `https://` proxies
   are left to `reqwest`. A connection that fails because of the proxy is a network failure, so it does
   not fall back.
