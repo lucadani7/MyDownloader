@@ -68,28 +68,22 @@ impl RetryPolicy {
 /// retries; not for anything that needs real randomness.
 pub fn random_unit() -> f64 {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static STATE: AtomicU64 = AtomicU64::new(0);
-    let step = |mut x: u64| {
-        if x == 0 {
-            // first use: start from the clock (the `| 1` keeps it away from 0)
-            x = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9E37_79B9_7F4A_7C15)
-                | 1;
-        }
-        // xorshift64
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
-    let mut next = 1;
-    let _ = STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-        next = step(x);
-        Some(next)
+    use std::sync::OnceLock;
+    // SplitMix64: a counter stepped by an odd constant, then scrambled
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x1234_5678_9ABC_DEF1)
     });
-    (next >> 11) as f64 / (1u64 << 53) as f64
+    let step = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut z = seed.wrapping_add(step).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// Statuses that usually go away by themselves: timeouts, "too many requests",
