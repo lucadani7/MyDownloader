@@ -5,6 +5,9 @@
 //! through a channel. "Pause" cancels the crawl; "Start" on the same URL resumes it from
 //! the journal, so closing the window mid-download is safe too.
 
+// Release builds on Windows are windowed apps: no console window opens behind the GUI.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod icon;
 mod queue;
 

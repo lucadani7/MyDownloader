@@ -5,6 +5,12 @@ edition = "2021"
 default-run = "mydownloader"
 description = "HTTP downloader with crawl depth and resume after interruption"
 license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/lucadani7/MyDownloader"
+homepage = "https://github.com/lucadani7/MyDownloader"
+keywords = ["downloader", "http", "crawler", "resume", "wget"]
+categories = ["command-line-utilities", "network-programming"]
+exclude = ["/.github", "/assets", "/packaging", "/100MB.zip", "/downloads", "/.idea"]
 
 [dependencies]
 anyhow = "1"

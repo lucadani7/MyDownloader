@@ -138,11 +138,16 @@ mod tests {
     }
 
     /// `ICON_DUMP=/tmp/icon.rgba cargo test --features gui --bin mydownloader-gui dump`
-    /// writes the raw pixels (512x512) so the icon can be looked at.
+    /// writes the raw pixels (512x512, or `ICON_SIZE`) so the icon can be looked at or
+    /// exported (`packaging/make_icons.py` turns a 1024x1024 dump into the PNG, ICO and ICNS files).
     #[test]
     fn dump() {
         if let Ok(path) = std::env::var("ICON_DUMP") {
-            std::fs::write(path, rgba(512)).unwrap();
+            let size = std::env::var("ICON_SIZE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512);
+            std::fs::write(path, rgba(size)).unwrap();
         }
     }
 }

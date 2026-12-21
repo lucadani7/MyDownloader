@@ -12,6 +12,26 @@ desktop app.
   interrupted crawl continues from the last finished URL.
 - **Parallel**: several downloads at once, with a progress bar per file.
 
+## Install
+
+Each [release](https://github.com/lucadani7/MyDownloader/releases) has, for Linux (x86_64),
+macOS (Apple Silicon and Intel) and Windows (x86_64), an archive with the command-line program
+`mydownloader` and the desktop app `mydownloader-gui`, plus `SHA256SUMS` to check the downloads.
+
+- **macOS app:** `MyDownloader-<version>-macos-<arch>.app.zip` holds `MyDownloader.app`. It is not
+  signed with an Apple Developer ID, so the first time macOS says it cannot be opened: go to
+  *System Settings > Privacy & Security* and press **Open Anyway** (or run
+  `xattr -dr com.apple.quarantine MyDownloader.app`).
+- **Windows:** unzip and run `mydownloader-gui.exe`. SmartScreen may warn about an unknown publisher:
+  *More info > Run anyway*.
+- **Linux:** the desktop app needs the GTK 3 libraries (`libgtk-3-0`). The archive also has a
+  `.desktop` file and an icon for your application menu; the command-line program needs nothing extra.
+- **Rust users:** `cargo install mydownloader` installs the command-line program, and
+  `cargo install mydownloader --features gui` adds the desktop app.
+- **Homebrew and Scoop:** every release also carries ready-made files (`mydownloader.rb`,
+  `mydownloader-gui.rb`, `mydownloader.json`) for a Homebrew tap and a Scoop bucket. See
+  [Releasing](#releasing).
+
 ## Build
 
 You need a recent stable Rust toolchain ([rustup.rs](https://rustup.rs)).
@@ -308,3 +328,19 @@ and the desktop app are thin front ends on top of it.
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE).
+
+## Releasing
+
+1. Set `version` in `Cargo.toml`, commit it together with `Cargo.lock`, and push.
+2. `git tag v0.1.0 && git push origin v0.1.0` (the tag must match the version). The
+   [release workflow](.github/workflows/release.yml) builds the four targets, writes `SHA256SUMS`
+   and publishes the release.
+3. `cargo publish` puts the crate on crates.io (the first time: `cargo login` with a token from crates.io).
+4. Optional: copy `mydownloader.rb` to `Formula/` and `mydownloader-gui.rb` to `Casks/` of a
+   `homebrew-mydownloader` repository (then `brew install lucadani7/mydownloader/mydownloader`), and
+   `mydownloader.json` to the `bucket/` folder of a Scoop bucket repository.
+
+The files in `assets/icons/` come from the icon drawn in `gui/icon.rs`; `packaging/make_icons.py`
+regenerates them if the drawing changes. The app bundle for macOS is not notarized, because that needs a paid
+Apple Developer account; Homebrew casks that fail the Gatekeeper check are no longer accepted in the
+main `homebrew/cask` repository, which is why the cask is meant for your own tap.

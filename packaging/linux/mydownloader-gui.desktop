@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MyDownloader
+Comment=Download files and whole sites, with resume
+Exec=mydownloader-gui
+Icon=mydownloader
+Terminal=false
+Categories=Network;FileTransfer;
