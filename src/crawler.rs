@@ -13,8 +13,8 @@
 //! deleted once a crawl finishes without failures.
 
 use crate::download::{fetch, file_name_from_url, sanitize_component, Fetched};
-use crate::extract::extract_links;
 use crate::events::{Reporter, Update};
+use crate::extract::extract_links;
 use crate::journal::{self, Event, Journal};
 use anyhow::Result;
 use futures_util::stream::{self, StreamExt};
@@ -86,7 +86,10 @@ fn looks_like_html(fetched: &Fetched) -> bool {
             let ct = ct.to_ascii_lowercase();
             ct.contains("text/html") || ct.contains("application/xhtml")
         }
-        None => matches!(fetched.path.extension().and_then(|e| e.to_str()), Some("html" | "htm")),
+        None => matches!(
+            fetched.path.extension().and_then(|e| e.to_str()),
+            Some("html" | "htm")
+        ),
     }
 }
 
@@ -101,7 +104,10 @@ async fn process(
 ) -> Result<Vec<Url>> {
     let dir = local_dir_for(url, &cfg.out);
     let fetched = fetch(client, url, &dir, reporter).await?;
-    reporter.report(Update::Saved { url: url.clone(), path: fetched.path.clone() });
+    reporter.report(Update::Saved {
+        url: url.clone(),
+        path: fetched.path.clone(),
+    });
 
     let expand = level < cfg.max_depth
         && (cfg.any_host || url.host_str() == start_host)
@@ -146,7 +152,11 @@ where
     let start = normalize(start);
 
     // A saved journal is reused only if it belongs to exactly this crawl
-    let previous = if cfg.fresh { None } else { journal::replay(&journal_path)? };
+    let previous = if cfg.fresh {
+        None
+    } else {
+        journal::replay(&journal_path)?
+    };
     let previous = previous.filter(|r| {
         matches!(&r.start, Some((u, d, a)) if *u == start && *d == cfg.max_depth && *a == cfg.any_host)
     });
@@ -170,7 +180,10 @@ where
                 }
             }
             let pending: usize = by_level.values().map(Vec::len).sum();
-            reporter.report(Update::Resuming { done: summary.skipped, pending });
+            reporter.report(Update::Resuming {
+                done: summary.skipped,
+                pending,
+            });
             Journal::open_append(&journal_path)?
         }
         None => {
@@ -180,7 +193,10 @@ where
                 max_depth: cfg.max_depth,
                 any_host: cfg.any_host,
             })?;
-            j.append(&Event::Queued { url: start.clone(), level: 0 })?;
+            j.append(&Event::Queued {
+                url: start.clone(),
+                level: 0,
+            })?;
             visited.insert(local_path_for(&start, &cfg.out));
             by_level.entry(0).or_default().push(start);
             j
@@ -203,7 +219,8 @@ where
                     let start_host = start_host.clone();
                     async move {
                         let res =
-                            process(client, &url, level, cfg, start_host.as_deref(), reporter).await;
+                            process(client, &url, level, cfg, start_host.as_deref(), reporter)
+                                .await;
                         (url, res)
                     }
                 })
@@ -231,7 +248,10 @@ where
                     for link in links {
                         let link = normalize(link);
                         if visited.insert(local_path_for(&link, &cfg.out)) {
-                            journal.append(&Event::Queued { url: link.clone(), level: level + 1 })?;
+                            journal.append(&Event::Queued {
+                                url: link.clone(),
+                                level: level + 1,
+                            })?;
                             by_level.entry(level + 1).or_default().push(link);
                         }
                     }
@@ -240,7 +260,10 @@ where
                 }
                 Err(e) => {
                     summary.failed += 1;
-                    reporter.report(Update::Failed { url: url.clone(), error: format!("{e:#}") });
+                    reporter.report(Update::Failed {
+                        url: url.clone(),
+                        error: format!("{e:#}"),
+                    });
                 }
             }
         }

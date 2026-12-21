@@ -55,7 +55,10 @@ async fn cancelled_crawl_can_be_resumed_to_completion() {
     let second = run(&server, 2, dir.path()).await;
     assert!(!second.interrupted);
     // index, page2, file.bin, img/a.png, deep.html; /missing/gone.bin fails
-    assert_eq!((second.downloaded, second.failed, second.skipped), (5, 1, 0));
+    assert_eq!(
+        (second.downloaded, second.failed, second.skipped),
+        (5, 1, 0)
+    );
     assert!(saved(dir.path(), "deep.html"));
 }
 
@@ -67,12 +70,36 @@ async fn resumes_from_a_journal_left_by_a_crash() {
 
     // State after a crash: index.html was finished and its links queued, nothing else done
     let mut j = Journal::create(&dir.path().join(JOURNAL_FILE)).unwrap();
-    j.append(&Event::Start { url: u("/index.html"), max_depth: 1, any_host: false }).unwrap();
-    j.append(&Event::Queued { url: u("/index.html"), level: 0 }).unwrap();
-    j.append(&Event::Queued { url: u("/page2.html"), level: 1 }).unwrap();
-    j.append(&Event::Queued { url: u("/file.bin"), level: 1 }).unwrap();
-    j.append(&Event::Queued { url: u("/img/a.png"), level: 1 }).unwrap();
-    j.append(&Event::Done { url: u("/index.html") }).unwrap();
+    j.append(&Event::Start {
+        url: u("/index.html"),
+        max_depth: 1,
+        any_host: false,
+    })
+    .unwrap();
+    j.append(&Event::Queued {
+        url: u("/index.html"),
+        level: 0,
+    })
+    .unwrap();
+    j.append(&Event::Queued {
+        url: u("/page2.html"),
+        level: 1,
+    })
+    .unwrap();
+    j.append(&Event::Queued {
+        url: u("/file.bin"),
+        level: 1,
+    })
+    .unwrap();
+    j.append(&Event::Queued {
+        url: u("/img/a.png"),
+        level: 1,
+    })
+    .unwrap();
+    j.append(&Event::Done {
+        url: u("/index.html"),
+    })
+    .unwrap();
     drop(j);
 
     let s = run(&server, 1, dir.path()).await;
@@ -98,7 +125,10 @@ async fn rerun_retries_only_the_failed_urls() {
 
     let second = run(&server, 1, dir.path()).await;
 
-    assert_eq!((second.downloaded, second.failed, second.skipped), (0, 1, 4));
+    assert_eq!(
+        (second.downloaded, second.failed, second.skipped),
+        (0, 1, 4)
+    );
     let requests = server.requests();
     assert_eq!(requests.len(), before + 1);
     assert_eq!(requests.last().unwrap().path, "/missing/gone.bin");

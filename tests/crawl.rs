@@ -71,7 +71,11 @@ async fn depth_3_reaches_deeper_files_and_never_fetches_a_page_twice() {
     run(&server, 3, dir.path()).await;
 
     assert!(saved(dir.path(), "deeper.bin"));
-    let index_requests = server.requests().iter().filter(|r| r.path == "/index.html").count();
+    let index_requests = server
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/index.html")
+        .count();
     assert_eq!(index_requests, 1); // page2 links back to index, but it is already visited
 }
 

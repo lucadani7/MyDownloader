@@ -100,7 +100,13 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { url: String::new(), out: default_out_dir(), depth: 1, jobs: 4, any_host: false }
+        Settings {
+            url: String::new(),
+            out: default_out_dir(),
+            depth: 1,
+            jobs: 4,
+            any_host: false,
+        }
     }
 }
 
@@ -248,7 +254,10 @@ impl App {
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let reporter = ChannelReporter { tx: tx.clone(), ctx: ctx.clone() };
+            let reporter = ChannelReporter {
+                tx: tx.clone(),
+                ctx: ctx.clone(),
+            };
             let result = match tokio::runtime::Runtime::new() {
                 Ok(rt) => rt.block_on(run_crawl(url, cfg, reporter, stop)),
                 Err(e) => Err(format!("could not start the async runtime: {e}")),
@@ -274,9 +283,18 @@ impl App {
             }
             Update::Started { url } => {
                 let name = file_name_from_url(&url);
-                self.active.push(Active { url, name, downloaded: 0, total: None });
+                self.active.push(Active {
+                    url,
+                    name,
+                    downloaded: 0,
+                    total: None,
+                });
             }
-            Update::Progress { url, downloaded, total } => {
+            Update::Progress {
+                url,
+                downloaded,
+                total,
+            } => {
                 if let Some(a) = self.active.iter_mut().find(|a| a.url == url) {
                     a.downloaded = downloaded;
                     a.total = total;
@@ -357,7 +375,10 @@ impl App {
         });
 
         ui.horizontal(|ui| {
-            if ui.add_enabled(idle, egui::Button::new("Start / Resume")).clicked() {
+            if ui
+                .add_enabled(idle, egui::Button::new("Start / Resume"))
+                .clicked()
+            {
                 self.start(ctx);
             }
             if ui
@@ -374,45 +395,47 @@ impl App {
         ui.heading("In progress");
         // Each scroll area gets its own id scope, otherwise egui reports an id clash
         ui.push_id("active_list", |ui| {
-        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            if self.active.is_empty() {
-                ui.weak("Nothing downloading right now.");
-            }
-            for a in &self.active {
-                ui.label(&a.name);
-                match a.total {
-                    Some(total) if total > 0 => {
-                        let fraction = (a.downloaded as f32 / total as f32).clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(fraction).text(format!(
-                            "{} / {}",
-                            human(a.downloaded),
-                            human(total)
-                        )));
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    if self.active.is_empty() {
+                        ui.weak("Nothing downloading right now.");
                     }
-                    _ => {
-                        ui.add(
-                            egui::ProgressBar::new(0.0)
-                                .text(human(a.downloaded))
-                                .animate(true),
-                        );
+                    for a in &self.active {
+                        ui.label(&a.name);
+                        match a.total {
+                            Some(total) if total > 0 => {
+                                let fraction = (a.downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                                ui.add(egui::ProgressBar::new(fraction).text(format!(
+                                    "{} / {}",
+                                    human(a.downloaded),
+                                    human(total)
+                                )));
+                            }
+                            _ => {
+                                ui.add(
+                                    egui::ProgressBar::new(0.0)
+                                        .text(human(a.downloaded))
+                                        .animate(true),
+                                );
+                            }
+                        }
                     }
-                }
-            }
-        });
+                });
         });
     }
 
     fn log_ui(&self, ui: &mut egui::Ui) {
         ui.heading("Log");
         ui.push_id("log_list", |ui| {
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for line in &self.log {
-                    ui.monospace(line);
-                }
-            });
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        ui.monospace(line);
+                    }
+                });
         });
     }
 }

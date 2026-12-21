@@ -5,6 +5,7 @@
 //!   - `If-Range: <etag>` -> if it does not match, ignore Range and send the full body (200)
 //!   - simulating a connection that dies mid-body (first response only)
 //!   - turning Range support off entirely
+//!
 //! Every request is recorded so tests can assert on the headers the client sent.
 #![allow(dead_code)]
 
@@ -111,15 +112,14 @@ struct Plan {
 }
 
 fn parse_range_start(value: &str) -> Option<usize> {
-    value.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()
+    value
+        .strip_prefix("bytes=")?
+        .strip_suffix('-')?
+        .parse()
+        .ok()
 }
 
-fn build_response(
-    st: &mut State,
-    path: &str,
-    range: Option<&str>,
-    if_range: Option<&str>,
-) -> Plan {
+fn build_response(st: &mut State, path: &str, range: Option<&str>, if_range: Option<&str>) -> Plan {
     if let Some((content_type, body)) = st.routes.get(path).cloned() {
         return Plan {
             status: "200 OK",
@@ -130,7 +130,12 @@ fn build_response(
     }
 
     if path.starts_with("/missing") {
-        return Plan { status: "404 Not Found", headers: vec![], body: vec![], cut_after: None };
+        return Plan {
+            status: "404 Not Found",
+            headers: vec![],
+            body: vec![],
+            cut_after: None,
+        };
     }
 
     let total = st.body.len();
@@ -143,7 +148,11 @@ fn build_response(
     ];
 
     // Which start offset (if any) do we honor?
-    let mut start = if st.support_range { range.and_then(parse_range_start) } else { None };
+    let mut start = if st.support_range {
+        range.and_then(parse_range_start)
+    } else {
+        None
+    };
     if let Some(v) = if_range {
         if v != st.etag {
             start = None; // validator mismatch: send the whole (new) file
@@ -153,18 +162,36 @@ fn build_response(
     match start {
         Some(s) if s >= total => {
             headers.push(("Content-Range".to_string(), format!("bytes */{total}")));
-            Plan { status: "416 Range Not Satisfiable", headers, body: vec![], cut_after: None }
+            Plan {
+                status: "416 Range Not Satisfiable",
+                headers,
+                body: vec![],
+                cut_after: None,
+            }
         }
         Some(s) => {
-            headers.push(("Content-Range".to_string(), format!("bytes {}-{}/{}", s, total - 1, total)));
+            headers.push((
+                "Content-Range".to_string(),
+                format!("bytes {}-{}/{}", s, total - 1, total),
+            ));
             let body = st.body[s..].to_vec();
             let cut_after = st.interrupt_first_at.take().filter(|&n| n < body.len());
-            Plan { status: "206 Partial Content", headers, body, cut_after }
+            Plan {
+                status: "206 Partial Content",
+                headers,
+                body,
+                cut_after,
+            }
         }
         None => {
             let body = st.body.clone();
             let cut_after = st.interrupt_first_at.take().filter(|&n| n < body.len());
-            Plan { status: "200 OK", headers, body, cut_after }
+            Plan {
+                status: "200 OK",
+                headers,
+                body,
+                cut_after,
+            }
         }
     }
 }
@@ -218,7 +245,10 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
     for (k, v) in &plan.headers {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
-    out.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", plan.body.len()));
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        plan.body.len()
+    ));
     stream.write_all(out.as_bytes()).await?;
 
     let to_send = plan.cut_after.unwrap_or(plan.body.len());
@@ -255,7 +285,11 @@ pub async fn site() -> TestServer {
         html,
         br#"<a href="/deep.html">deep</a> <a href="/index.html">back</a>"#.to_vec(),
     );
-    server.add_route("/deep.html", html, br#"<a href="/deeper.bin">bin</a>"#.to_vec());
+    server.add_route(
+        "/deep.html",
+        html,
+        br#"<a href="/deeper.bin">bin</a>"#.to_vec(),
+    );
     server.add_route("/file.bin", "application/octet-stream", make_body(2_000));
     server.add_route("/img/a.png", "image/png", make_body(3_000));
     server.add_route("/deeper.bin", "application/octet-stream", make_body(4_000));

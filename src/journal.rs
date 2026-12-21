@@ -16,7 +16,11 @@ use url::Url;
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     /// First line: the parameters of the crawl. A journal is only reused for the same ones.
-    Start { url: Url, max_depth: u32, any_host: bool },
+    Start {
+        url: Url,
+        max_depth: u32,
+        any_host: bool,
+    },
     /// A URL was discovered at the given level.
     Queued { url: Url, level: u32 },
     /// The URL was downloaded and its links (if any) were queued.
@@ -30,7 +34,11 @@ pub struct Journal {
 impl Journal {
     /// Creates the journal, discarding any previous content.
     pub fn create(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
         Ok(Journal { file })
     }
 
@@ -67,9 +75,15 @@ pub fn replay(path: &Path) -> io::Result<Option<Replayed>> {
 
     let mut replayed = Replayed::default();
     for line in text.lines() {
-        let Ok(event) = serde_json::from_str::<Event>(line) else { continue };
+        let Ok(event) = serde_json::from_str::<Event>(line) else {
+            continue;
+        };
         match event {
-            Event::Start { url, max_depth, any_host } => {
+            Event::Start {
+                url,
+                max_depth,
+                any_host,
+            } => {
                 replayed.start = Some((url, max_depth, any_host));
             }
             Event::Queued { url, level } => replayed.queued.push((url, level)),
@@ -93,14 +107,28 @@ mod tests {
         let b = Url::parse("http://example.com/b").unwrap();
 
         let mut j = Journal::create(&path).unwrap();
-        j.append(&Event::Start { url: a.clone(), max_depth: 2, any_host: false }).unwrap();
-        j.append(&Event::Queued { url: a.clone(), level: 0 }).unwrap();
-        j.append(&Event::Queued { url: b.clone(), level: 1 }).unwrap();
+        j.append(&Event::Start {
+            url: a.clone(),
+            max_depth: 2,
+            any_host: false,
+        })
+        .unwrap();
+        j.append(&Event::Queued {
+            url: a.clone(),
+            level: 0,
+        })
+        .unwrap();
+        j.append(&Event::Queued {
+            url: b.clone(),
+            level: 1,
+        })
+        .unwrap();
         j.append(&Event::Done { url: a.clone() }).unwrap();
         drop(j);
         // simulate a crash in the middle of writing the next line
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(b"{\"event\":\"done\",\"url\":\"http://exa").unwrap();
+        f.write_all(b"{\"event\":\"done\",\"url\":\"http://exa")
+            .unwrap();
 
         let r = replay(&path).unwrap().unwrap();
         assert_eq!(r.start, Some((a.clone(), 2, false)));

@@ -14,7 +14,9 @@ async fn downloads_a_full_file() {
     let server = TestServer::start(body.clone(), "\"v1\"").await;
     let dir = tempfile::tempdir().unwrap();
 
-    let path = download(&client(), &server.url("/data.bin"), dir.path()).await.unwrap();
+    let path = download(&client(), &server.url("/data.bin"), dir.path())
+        .await
+        .unwrap();
 
     assert_eq!(fs::read(&path).unwrap(), body);
     assert!(!dir.path().join("data.bin.part").exists());
@@ -35,7 +37,10 @@ async fn resumes_after_interruption() {
     // First attempt: the connection dies mid-body
     assert!(download(&client(), &url, dir.path()).await.is_err());
     let partial = fs::metadata(&part).unwrap().len();
-    assert!(partial > 0 && partial < body.len() as u64, "partial = {partial}");
+    assert!(
+        partial > 0 && partial < body.len() as u64,
+        "partial = {partial}"
+    );
     assert!(!dir.path().join("data.bin").exists());
 
     // Second attempt: resumes from where it stopped
@@ -61,7 +66,9 @@ async fn restarts_when_server_ignores_range() {
     fs::write(dir.path().join("data.bin.part"), &body[..1000]).unwrap();
     fs::write(dir.path().join("data.bin.part.meta"), "\"v1\"").unwrap();
 
-    let path = download(&client(), &server.url("/data.bin"), dir.path()).await.unwrap();
+    let path = download(&client(), &server.url("/data.bin"), dir.path())
+        .await
+        .unwrap();
 
     assert_eq!(fs::read(&path).unwrap(), body); // no duplicated prefix
     assert_eq!(server.requests()[0].range.as_deref(), Some("bytes=1000-"));
@@ -77,7 +84,9 @@ async fn restarts_when_remote_file_changed() {
     fs::write(dir.path().join("data.bin.part"), vec![0xAB; 5000]).unwrap();
     fs::write(dir.path().join("data.bin.part.meta"), "\"v1\"").unwrap();
 
-    let path = download(&client(), &server.url("/data.bin"), dir.path()).await.unwrap();
+    let path = download(&client(), &server.url("/data.bin"), dir.path())
+        .await
+        .unwrap();
 
     assert_eq!(fs::read(&path).unwrap(), new_body); // none of the stale bytes survive
     let req = &server.requests()[0];
@@ -95,11 +104,16 @@ async fn finalizes_when_part_is_already_complete() {
     fs::write(dir.path().join("data.bin.part"), &body).unwrap();
     fs::write(dir.path().join("data.bin.part.meta"), "\"v1\"").unwrap();
 
-    let path = download(&client(), &server.url("/data.bin"), dir.path()).await.unwrap();
+    let path = download(&client(), &server.url("/data.bin"), dir.path())
+        .await
+        .unwrap();
 
     assert_eq!(fs::read(&path).unwrap(), body);
     assert!(!dir.path().join("data.bin.part").exists());
-    assert_eq!(server.requests()[0].range, Some(format!("bytes={}-", body.len())));
+    assert_eq!(
+        server.requests()[0].range,
+        Some(format!("bytes={}-", body.len()))
+    );
 }
 
 #[tokio::test]

@@ -46,7 +46,10 @@ struct CliReporter {
 
 impl CliReporter {
     fn new() -> Self {
-        CliReporter { multi: MultiProgress::new(), bars: Mutex::new(HashMap::new()) }
+        CliReporter {
+            multi: MultiProgress::new(),
+            bars: Mutex::new(HashMap::new()),
+        }
     }
 
     fn style() -> ProgressStyle {
@@ -76,7 +79,11 @@ impl Reporter for CliReporter {
                 bar.set_message(file_name_from_url(&url));
                 self.bars.lock().unwrap().insert(url, bar);
             }
-            Update::Progress { url, downloaded, total } => {
+            Update::Progress {
+                url,
+                downloaded,
+                total,
+            } => {
                 if let Some(bar) = self.bars.lock().unwrap().get(&url) {
                     if let Some(total) = total {
                         bar.set_length(total);

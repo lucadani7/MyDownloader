@@ -17,14 +17,20 @@ pub fn extract_links(base: &Url, html: &str) -> Vec<Url> {
     let mut seen = HashSet::new();
     let mut links = Vec::new();
     for element in document.select(&selector) {
-        let raw = match element.value().attr("href").or_else(|| element.value().attr("src")) {
+        let raw = match element
+            .value()
+            .attr("href")
+            .or_else(|| element.value().attr("src"))
+        {
             Some(r) => r.trim(),
             None => continue,
         };
         if raw.is_empty() {
             continue;
         }
-        let Ok(mut url) = base.join(raw) else { continue };
+        let Ok(mut url) = base.join(raw) else {
+            continue;
+        };
         if !matches!(url.scheme(), "http" | "https") {
             continue; // mailto:, javascript:, data:, tel: ...
         }
@@ -50,7 +56,11 @@ mod tests {
         let html = r##"<a href="a.zip#part">a</a><img src="/img/b.png"><a href="../c.pdf">c</a>"##;
         assert_eq!(
             as_strings(&extract_links(&base, html)),
-            ["http://example.com/dir/a.zip", "http://example.com/img/b.png", "http://example.com/c.pdf"]
+            [
+                "http://example.com/dir/a.zip",
+                "http://example.com/img/b.png",
+                "http://example.com/c.pdf"
+            ]
         );
     }
 
@@ -59,13 +69,19 @@ mod tests {
         let base = Url::parse("http://example.com/").unwrap();
         let html = r#"<a href="mailto:x@y.z">m</a><a href="javascript:void(0)">j</a>
                       <a href="data:text/plain,hi">d</a><a href="">e</a><a href="ok.txt">ok</a>"#;
-        assert_eq!(as_strings(&extract_links(&base, html)), ["http://example.com/ok.txt"]);
+        assert_eq!(
+            as_strings(&extract_links(&base, html)),
+            ["http://example.com/ok.txt"]
+        );
     }
 
     #[test]
     fn removes_duplicates() {
         let base = Url::parse("http://example.com/").unwrap();
         let html = r##"<a href="a.txt">1</a><a href="/a.txt#x">2</a><img src="a.txt">"##;
-        assert_eq!(as_strings(&extract_links(&base, html)), ["http://example.com/a.txt"]);
+        assert_eq!(
+            as_strings(&extract_links(&base, html)),
+            ["http://example.com/a.txt"]
+        );
     }
 }

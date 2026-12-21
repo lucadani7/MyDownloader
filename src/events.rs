@@ -12,7 +12,11 @@ pub enum Update {
     Started { url: Url },
     /// Bytes received so far (including bytes kept from an earlier run) and the total, if known.
     /// Sent at most a few times per second per download.
-    Progress { url: Url, downloaded: u64, total: Option<u64> },
+    Progress {
+        url: Url,
+        downloaded: u64,
+        total: Option<u64>,
+    },
     /// The file is complete and saved at `path`.
     Saved { url: Url, path: PathBuf },
     /// The URL could not be downloaded.
