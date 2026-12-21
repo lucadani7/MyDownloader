@@ -13,6 +13,7 @@ pub mod journal;
 pub mod manifest;
 pub mod native;
 pub mod polite;
+pub mod proxy;
 pub mod rewrite;
 pub mod robots;
 pub mod segmented;

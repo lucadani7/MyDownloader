@@ -126,7 +126,7 @@ fn ends_with_path(path: &str, name: &str) -> bool {
 }
 
 /// `%20` -> ` `. Anything that is not valid UTF-8 afterwards is replaced, not rejected.
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

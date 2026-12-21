@@ -11,6 +11,7 @@
 //! (see `segmented`). Temporary failures (5xx, 429, dropped connections) are retried with exponential backoff,
 //! honoring `Retry-After`; a retry after a dropped connection resumes from the bytes received.
 
+use crate::checksums::percent_decode;
 use crate::events::{NoReporter, Reporter, Update};
 use crate::http::Client;
 use crate::polite::{
@@ -65,18 +66,63 @@ pub(crate) fn header_text(headers: &HeaderMap, name: header::HeaderName) -> Opti
         .map(str::to_string)
 }
 
-/// Replaces everything except letters, digits, `.`, `-` and `_` with `_`.
+/// Names Windows will not accept for a file, whatever the extension (`CON.txt` too).
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// The longest file name we write, in bytes (most file systems stop at 255).
+const MAX_NAME_BYTES: usize = 200;
+
+/// Turns one piece of a URL path into a name every common file system accepts, changing as
+/// little as possible: `%20` becomes a space and `%C3%A9` becomes `é`, letters of any language
+/// stay as they are, and only what cannot be in a file name is replaced with `_`:
+/// `/ \ : * ? " < > |` and control characters. Names Windows reserves (`CON`, `NUL`, `COM1`...)
+/// get a `_` in front, trailing dots and spaces (which Windows drops) are removed, and a name
+/// over 200 bytes is cut short and tagged with a hash of the whole.
 /// The result can still be empty or consist only of dots; callers must check that.
 pub fn sanitize_component(raw: &str) -> String {
-    raw.chars()
+    let decoded = percent_decode(raw);
+    let mut name: String = decoded
+        .chars()
         .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
+            if c.is_control() || c == '\u{FFFD}' || "/\\:*?\"<>|".contains(c) {
                 '_'
+            } else {
+                c
             }
         })
-        .collect()
+        .collect();
+    // a name made only of dots is for the caller to deal with ("." and ".." mean something)
+    if !name.chars().all(|c| c == '.') {
+        name.truncate(name.trim_end_matches(['.', ' ']).len());
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    if RESERVED_NAMES
+        .iter()
+        .any(|reserved| stem.trim_end().eq_ignore_ascii_case(reserved))
+    {
+        name.insert(0, '_');
+    }
+    if name.len() > MAX_NAME_BYTES {
+        name = shorten(&name, raw);
+    }
+    name
+}
+
+/// `name` cut to fit, keeping a short extension, with a tag from the original text so that
+/// two long names that start alike stay different.
+fn shorten(name: &str, original: &str) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= 16 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let mut keep = MAX_NAME_BYTES - 9 - ext.len();
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}-{:08x}{}", &stem[..keep], fnv1a(original), ext)
 }
 
 /// 32-bit FNV-1a. Handwritten (instead of `DefaultHasher`) so the result is stable
@@ -120,8 +166,8 @@ fn with_tag(name: &str, tag: &str) -> String {
 }
 
 /// Like [`file_name_from_url`], with a tag made from the whole URL added. Used for a URL
-/// whose plain name is already taken by a different URL (`/a~b.txt` and `/a_b.txt` are both
-/// `a_b.txt`, because `~` is replaced). The same URL always gets the same name, so a resumed download finds its file.
+/// whose plain name is already taken by a different URL (`/a%3Ab.txt` and `/a_b.txt` are both
+/// `a_b.txt`, because `:` is replaced, and `/Report.pdf` and `/report.pdf` are one file on a Mac). The same URL always gets the same name, so a resumed download finds its file.
 pub fn unique_file_name_from_url(url: &Url) -> String {
     let mut whole = url.clone();
     whole.set_fragment(None);
@@ -495,14 +541,14 @@ mod tests {
     #[test]
     fn a_unique_name_is_stable_and_differs_for_different_urls() {
         let u = |s: &str| Url::parse(s).unwrap();
-        let a = unique_file_name_from_url(&u("http://h/a~b.txt"));
+        let a = unique_file_name_from_url(&u("http://h/a%3Ab.txt"));
         let b = unique_file_name_from_url(&u("http://h/a_b.txt"));
-        assert_eq!(file_name_from_url(&u("http://h/a~b.txt")), "a_b.txt");
+        assert_eq!(file_name_from_url(&u("http://h/a%3Ab.txt")), "a_b.txt");
         assert_eq!(file_name_from_url(&u("http://h/a_b.txt")), "a_b.txt");
         assert!(a.starts_with("a_b-") && a.ends_with(".txt"), "{a}");
         assert_ne!(a, b);
         // stable, and the fragment is no part of it
-        assert_eq!(a, unique_file_name_from_url(&u("http://h/a~b.txt#x")));
+        assert_eq!(a, unique_file_name_from_url(&u("http://h/a%3Ab.txt#x")));
         // no extension: the tag goes last
         let c = unique_file_name_from_url(&u("http://h/README"));
         assert!(
@@ -536,8 +582,49 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_replaces_unsafe_characters() {
-        assert_eq!(sanitize_component("a b/c:d"), "a_b_c_d");
+    fn sanitize_replaces_only_what_a_file_system_refuses() {
+        assert_eq!(sanitize_component("a%2Fb%3Ac%2Ad%3Fe"), "a_b_c_d_e");
+        assert_eq!(sanitize_component("q\"<>|\\x"), "q_____x");
+        assert_eq!(sanitize_component("a\u{1}b\u{7f}c"), "a_b_c");
         assert_eq!(sanitize_component("ok-file_1.txt"), "ok-file_1.txt");
+        // what is fine stays, in any language
+        assert_eq!(
+            sanitize_component("a~b$c&d+e,f;g=h@i!j'k(l).txt"),
+            "a~b$c&d+e,f;g=h@i!j'k(l).txt"
+        );
+        assert_eq!(sanitize_component("Raport%20final.pdf"), "Raport final.pdf");
+        assert_eq!(sanitize_component("%C8%9Bar%C4%83.txt"), "țară.txt");
+        assert_eq!(sanitize_component("日本語.html"), "日本語.html");
+        // bytes that are not UTF-8 cannot be a name; a bad escape stays as written
+        assert_eq!(sanitize_component("a%FFb"), "a_b");
+        assert_eq!(sanitize_component("100%"), "100%");
+    }
+
+    #[test]
+    fn sanitize_deals_with_windows_and_long_names() {
+        // trailing dots and spaces are dropped by Windows; all-dots is left to the caller
+        assert_eq!(sanitize_component("name. . "), "name");
+        assert_eq!(sanitize_component(".."), "..");
+        assert_eq!(sanitize_component(".hidden"), ".hidden");
+        // reserved names, with or without extension, in any case
+        assert_eq!(sanitize_component("con"), "_con");
+        assert_eq!(sanitize_component("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_component("Com1.tar.gz"), "_Com1.tar.gz");
+        assert_eq!(sanitize_component("console.log"), "console.log");
+        assert_eq!(sanitize_component("lpt10"), "lpt10");
+        // long names are cut at a character boundary, keep the extension and differ by tag
+        let long_a = format!("{}.html", "é".repeat(300));
+        let long_b = format!("{}x.html", "é".repeat(300));
+        let (a, b) = (sanitize_component(&long_a), sanitize_component(&long_b));
+        assert!(
+            a.len() <= MAX_NAME_BYTES && a.ends_with(".html"),
+            "{}",
+            a.len()
+        );
+        assert!(a.is_char_boundary(a.len()) && a.starts_with("éé"));
+        assert_ne!(a, b);
+        assert_eq!(a, sanitize_component(&long_a)); // stable
+                                                    // a short name is never touched
+        assert_eq!(sanitize_component(&"a".repeat(200)), "a".repeat(200));
     }
 }

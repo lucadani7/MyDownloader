@@ -15,8 +15,10 @@
 //!     a small per-host pool; a pooled connection the server closed in the meantime is
 //!     detected and the request is repeated on a fresh one
 //!   * timeouts for connecting and for every read
+//!   * plain `http://` proxies (see [`crate::proxy`]): `https://` URLs through a `CONNECT`
+//!     tunnel, `http://` ones as absolute-form requests, `Proxy-Authorization: Basic`
 //!
-//! Not supported (on purpose): HTTP/2, proxies, compression (we never send
+//! Not supported (on purpose): HTTP/2, `https://` and SOCKS proxies, compression (we never send
 //! `Accept-Encoding`, so servers send the bytes as they are), cookies, authentication.
 
 use std::collections::HashMap;
@@ -26,6 +28,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::proxy::{Proxy, ProxyConfig};
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
@@ -161,6 +164,7 @@ struct Inner {
     read_timeout: Duration,
     max_redirects: usize,
     tls: TlsConnector,
+    proxies: ProxyConfig,
     idle: Mutex<HashMap<Key, Vec<Conn>>>,
 }
 
@@ -175,6 +179,7 @@ pub struct ClientBuilder {
     read_timeout: Duration,
     max_redirects: usize,
     extra_roots: Vec<CertificateDer<'static>>,
+    proxies: ProxyConfig,
 }
 
 impl Default for ClientBuilder {
@@ -185,6 +190,7 @@ impl Default for ClientBuilder {
             read_timeout: Duration::from_secs(60),
             max_redirects: 10,
             extra_roots: Vec::new(),
+            proxies: ProxyConfig::default(),
         }
     }
 }
@@ -208,6 +214,13 @@ impl ClientBuilder {
 
     pub fn max_redirects(mut self, n: usize) -> Self {
         self.max_redirects = n;
+        self
+    }
+
+    /// Sends requests through HTTP proxies: plain `http://` URLs as absolute-form requests,
+    /// `https://` ones through a `CONNECT` tunnel. Without this every connection is direct.
+    pub fn proxies(mut self, proxies: ProxyConfig) -> Self {
+        self.proxies = proxies;
         self
     }
 
@@ -243,6 +256,7 @@ impl ClientBuilder {
                 read_timeout: self.read_timeout,
                 max_redirects: self.max_redirects,
                 tls: TlsConnector::from(Arc::new(config)),
+                proxies: self.proxies,
                 idle: Mutex::new(HashMap::new()),
             }),
         })
@@ -389,7 +403,8 @@ impl Client {
         extra: &HeaderMap,
     ) -> Result<(Head, Conn, Key), Error> {
         let key = key_for(url)?;
-        let request = self.build_request(method, url, extra);
+        let proxy = self.inner.proxies.for_url(url);
+        let request = self.build_request(method, url, extra, proxy);
 
         if let Some(conn) = self.take_idle(&key) {
             match self.exchange(conn, &request).await {
@@ -398,27 +413,38 @@ impl Client {
                 Err(e) => return Err(e),
             }
         }
-        let conn = self.connect(url, &key).await?;
+        let conn = self.connect(url, &key, proxy).await?;
         let (head, conn) = self.exchange(conn, &request).await?;
         Ok((head, conn, key))
     }
 
-    /// The request, exactly as it goes over the wire.
-    fn build_request(&self, method: &Method, url: &Url, extra: &HeaderMap) -> Vec<u8> {
-        let mut target = url.path().to_string();
-        if target.is_empty() {
-            target.push('/');
+    /// The request, exactly as it goes over the wire. `via` is the proxy the request goes
+    /// through, if any: a plain `http://` request then names the whole URL (RFC 9112
+    /// "absolute-form") and carries the proxy's credentials; an `https://` one is inside a
+    /// `CONNECT` tunnel and looks like any other.
+    fn build_request(
+        &self,
+        method: &Method,
+        url: &Url,
+        extra: &HeaderMap,
+        via: Option<&Proxy>,
+    ) -> Vec<u8> {
+        let through_proxy = via.filter(|_| url.scheme() == "http");
+        // `Host` carries the port only when it is not the default of the scheme
+        let host_header = host_with_port(url);
+        let mut target = String::new();
+        if through_proxy.is_some() {
+            target.push_str(&format!("http://{host_header}"));
         }
+        target.push_str(if url.path().is_empty() {
+            "/"
+        } else {
+            url.path()
+        });
         if let Some(q) = url.query() {
             target.push('?');
             target.push_str(q);
         }
-        // `Host` carries the port only when it is not the default of the scheme
-        let host = url.host_str().unwrap_or_default();
-        let host_header = match url.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_string(),
-        };
 
         let mut out = format!("{method} {target} HTTP/1.1\r\nHost: {host_header}\r\n");
         if let Some(ua) = &self.inner.user_agent {
@@ -428,6 +454,9 @@ impl Client {
         }
         if !extra.contains_key(ACCEPT) {
             out.push_str("Accept: */*\r\n");
+        }
+        if let Some(auth) = through_proxy.and_then(|p| p.authorization.as_deref()) {
+            out.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
         }
         let mut bytes = out.into_bytes();
         for (name, value) in extra {
@@ -451,15 +480,21 @@ impl Client {
         Ok((head, conn))
     }
 
-    async fn connect(&self, url: &Url, key: &Key) -> Result<Conn, Error> {
+    /// Opens a connection to the server, or to the proxy when there is one. For an `https://`
+    /// URL through a proxy the proxy is first asked to open a tunnel (`CONNECT`), and the TLS
+    /// handshake then happens through it, with the real server.
+    async fn connect(&self, url: &Url, key: &Key, via: Option<&Proxy>) -> Result<Conn, Error> {
         let t = self.inner.connect_timeout;
-        let tcp = with_timeout(
-            t,
-            "connect",
-            TcpStream::connect((key.host.as_str(), key.port)),
-        )
-        .await?;
+        let (host, port) = match via {
+            Some(p) => (p.host.as_str(), p.port),
+            None => (key.host.as_str(), key.port),
+        };
+        let tcp = with_timeout(t, "connect", TcpStream::connect((host, port))).await?;
         let _ = tcp.set_nodelay(true);
+        let mut io: Box<dyn Io> = Box::new(tcp);
+        if let (Some(proxy), true) = (via, key.tls) {
+            io = self.open_tunnel(io, key, proxy).await?;
+        }
         let io: Box<dyn Io> = if key.tls {
             let name = match url.host() {
                 Some(Host::Domain(d)) => ServerName::try_from(d.to_string())
@@ -469,17 +504,74 @@ impl Client {
                 None => return Err(Error::Builder("URL has no host".into())),
             };
             let tls = with_timeout(t, "TLS handshake", async {
-                self.inner.tls.connect(name, tcp).await.map_err(Error::Tls)
+                self.inner.tls.connect(name, io).await.map_err(Error::Tls)
             })
             .await?;
             Box::new(tls)
         } else {
-            Box::new(tcp)
+            io
         };
         Ok(Conn {
             io: BufReader::with_capacity(32 * 1024, io),
             idle_since: Instant::now(),
         })
+    }
+
+    /// `CONNECT host:port`: asks the proxy for a raw tunnel to the server. After a `2xx` the
+    /// connection carries whatever we send, untouched, to the server.
+    async fn open_tunnel(
+        &self,
+        io: Box<dyn Io>,
+        key: &Key,
+        proxy: &Proxy,
+    ) -> Result<Box<dyn Io>, Error> {
+        let authority = if key.host.contains(':') {
+            format!("[{}]:{}", key.host, key.port) // an IPv6 address
+        } else {
+            format!("{}:{}", key.host, key.port)
+        };
+        let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        if let Some(ua) = &self.inner.user_agent {
+            request.push_str(&format!("User-Agent: {ua}\r\n"));
+        }
+        if let Some(auth) = &proxy.authorization {
+            request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        request.push_str("\r\n");
+
+        let mut conn = Conn {
+            io: BufReader::with_capacity(4 * 1024, io),
+            idle_since: Instant::now(),
+        };
+        let t = self.inner.connect_timeout;
+        with_timeout(t, "proxy tunnel", async {
+            conn.io.get_mut().write_all(request.as_bytes()).await?;
+            conn.io.get_mut().flush().await
+        })
+        .await?;
+        let head = read_head(&mut conn, t).await?;
+        if !head.status.is_success() {
+            let hint = if head.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                " (the proxy wants credentials: use http://user:password@host:port)"
+            } else {
+                ""
+            };
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!(
+                    "the proxy {}:{} refused the tunnel to {authority}: {}{hint}",
+                    proxy.host, proxy.port, head.status
+                ),
+            )));
+        }
+        // nothing may follow the 2xx before the TLS handshake starts; bytes that did would
+        // be lost when the buffer is dropped
+        if !conn.io.buffer().is_empty() {
+            return Err(Error::Protocol(
+                "the proxy sent data after the tunnel was opened".into(),
+            ));
+        }
+        Ok(conn.io.into_inner())
     }
 
     fn take_idle(&self, key: &Key) -> Option<Conn> {
@@ -491,6 +583,15 @@ impl Client {
             }
         }
         None
+    }
+}
+
+/// `host` or `host:port`, the port only when the URL names one (the `Host` header form).
+fn host_with_port(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
     }
 }
 
@@ -1042,7 +1143,8 @@ mod tests {
             HeaderName::from_static("range"),
             HeaderValue::from_static("bytes=5-"),
         );
-        let text = String::from_utf8(client.build_request(&Method::GET, &url, &extra)).unwrap();
+        let text =
+            String::from_utf8(client.build_request(&Method::GET, &url, &extra, None)).unwrap();
         assert_eq!(
             text,
             "GET /a/b?x=1&y=2 HTTP/1.1\r\nHost: example.com:8080\r\nUser-Agent: test/1\r\nAccept: */*\r\nrange: bytes=5-\r\n\r\n"
@@ -1050,12 +1152,54 @@ mod tests {
 
         // default port: no port in Host; empty path becomes "/"
         let url = Url::parse("https://example.com").unwrap();
-        let text = String::from_utf8(client.build_request(&Method::HEAD, &url, &HeaderMap::new()))
-            .unwrap();
+        let text =
+            String::from_utf8(client.build_request(&Method::HEAD, &url, &HeaderMap::new(), None))
+                .unwrap();
         assert!(
             text.starts_with("HEAD / HTTP/1.1\r\nHost: example.com\r\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_request_through_a_proxy_names_the_whole_url_and_carries_the_login() {
+        let client = Client::builder().user_agent("test/1").build().unwrap();
+        let proxy = Proxy::parse("http://Aladdin:open%20sesame@proxy:3128").unwrap();
+        let url = Url::parse("http://example.com:8080/a/b?x=1#frag").unwrap();
+        let text = String::from_utf8(client.build_request(
+            &Method::GET,
+            &url,
+            &HeaderMap::new(),
+            Some(&proxy),
+        ))
+        .unwrap();
+        assert_eq!(
+            text,
+            "GET http://example.com:8080/a/b?x=1 HTTP/1.1\r\nHost: example.com:8080\r\nUser-Agent: test/1\r\nAccept: */*\r\nProxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n"
+        );
+        // an empty path still has a target, and an https request inside a tunnel is ordinary
+        let root = Url::parse("http://example.com").unwrap();
+        let text = String::from_utf8(client.build_request(
+            &Method::GET,
+            &root,
+            &HeaderMap::new(),
+            Some(&proxy),
+        ))
+        .unwrap();
+        assert!(
+            text.starts_with("GET http://example.com/ HTTP/1.1\r\n"),
+            "{text}"
+        );
+        let secure = Url::parse("https://example.com/p").unwrap();
+        let text = String::from_utf8(client.build_request(
+            &Method::GET,
+            &secure,
+            &HeaderMap::new(),
+            Some(&proxy),
+        ))
+        .unwrap();
+        assert!(text.starts_with("GET /p HTTP/1.1\r\n"), "{text}");
+        assert!(!text.contains("Proxy-Authorization"), "{text}");
     }
 
     #[test]

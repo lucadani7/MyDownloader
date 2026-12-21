@@ -58,6 +58,21 @@ fn regexes() -> &'static Regexes {
     })
 }
 
+/// A relative path written so it is read back as the same path inside a link: everything but
+/// letters, digits and `-._~` (and the `/` between names) becomes `%XX`, so a file called
+/// `Report 2024 #1.pdf` is linked as `Report%202024%20%231.pdf`.
+pub fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// The path that leads from the folder `from_dir` to the file `to`, with `/` as separator.
 /// Both paths must be written the same way (both relative to the same root, or both absolute).
 pub fn relative_path(from_dir: &Path, to: &Path) -> String {
@@ -108,7 +123,7 @@ impl Resolver<'_> {
         let mut link = match self.known.get(&url) {
             Some(target) => {
                 self.local += 1;
-                relative_path(self.page_dir, target)
+                encode_path(&relative_path(self.page_dir, target))
             }
             None if self.absolutize => url.to_string(),
             None => return None,
@@ -362,13 +377,32 @@ mod tests {
     }
 
     #[test]
-    fn local_file_names_need_no_escaping_in_a_link() {
-        // names come from `sanitize_component`, which leaves only these characters
-        for name in ["index.html", "page-1a2b3c4d.html", "a_b.c-d.png"] {
-            assert!(name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')));
-        }
+    fn names_with_spaces_and_symbols_are_escaped_in_a_link() {
+        assert_eq!(
+            encode_path("a/b-c_d.e~f/index.html"),
+            "a/b-c_d.e~f/index.html"
+        );
+        assert_eq!(
+            encode_path("Report 2024 #1.pdf"),
+            "Report%202024%20%231.pdf"
+        );
+        assert_eq!(encode_path("a?b&c%d.html"), "a%3Fb%26c%25d.html");
+        assert_eq!(
+            encode_path("țară/日本.html"),
+            "%C8%9Bar%C4%83/%E6%97%A5%E6%9C%AC.html"
+        );
+
+        // and a rewritten page uses it, with `&` doubled for HTML
+        let known = known(&[("http://h/a%20b&c.html", "out/h/a b&c.html")]);
+        let base = Url::parse("http://h/index.html").unwrap();
+        let (new, n) = rewrite_html(
+            r#"<a href="a%20b&amp;c.html#top">x</a>"#,
+            &base,
+            Path::new("out/h/index.html"),
+            &known,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(new, r#"<a href="a%20b%26c.html#top">x</a>"#);
     }
 
     #[test]
@@ -395,7 +429,7 @@ mod tests {
         assert!(new.contains(r#"@import "missing.css""#), "{new}");
         assert!(new.contains("url(hero.jpg)"), "{new}");
         assert!(
-            new.contains(r#"srcset="a.png 1x, a@2x.png 2x, other.png 3x""#),
+            new.contains(r#"srcset="a.png 1x, a%402x.png 2x, other.png 3x""#),
             "{new}"
         );
     }

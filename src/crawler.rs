@@ -155,7 +155,7 @@ fn local_path_for(url: &Url, root: &Path) -> PathBuf {
 }
 
 /// Are these two URLs one resource that merely maps to the same file name? `/` and
-/// `/index.html` are (and `http` and `https`), `/a~b.txt` and `/a_b.txt` are not.
+/// `/index.html` are (and `http` and `https`), `/a%3Ab.txt` and `/a_b.txt` are not.
 fn same_resource(a: &Url, b: &Url) -> bool {
     let parts = |u: &Url| {
         let mut segments: Vec<String> = u
@@ -186,34 +186,40 @@ enum Claim {
     Free,
     /// The same resource is already on the list: skip this one.
     Duplicate,
-    /// A different URL has the name already (`~` and `_` both end up as `_`); this one is
+    /// A different URL has the name already (`:` and `_` both end up as `_`, `A.txt` and `a.txt` are one file on a Mac); this one is
     /// saved under another name.
     Renamed { clashes_with: Url, saved_as: String },
+}
+
+/// The key under which a file is claimed. Lowercase, because macOS and Windows do not tell
+/// `Report.pdf` from `report.pdf`: two such files would overwrite each other there.
+fn claim_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// Reserves the file `url` will be saved to. `claimed` maps files to the URL that has them;
 /// a URL that had to be renamed is added to `renamed`.
 fn claim(
-    claimed: &mut HashMap<PathBuf, Url>,
+    claimed: &mut HashMap<String, Url>,
     renamed: &Mutex<HashSet<Url>>,
     url: &Url,
     root: &Path,
 ) -> Claim {
     let plain = local_path_for(url, root);
-    match claimed.get(&plain) {
+    match claimed.get(&claim_key(&plain)) {
         None => {
-            claimed.insert(plain, url.clone());
+            claimed.insert(claim_key(&plain), url.clone());
             Claim::Free
         }
         Some(owner) if same_resource(owner, url) => Claim::Duplicate,
         Some(owner) => {
             let name = unique_file_name_from_url(url);
             let unique = local_dir_for(url, root).join(&name);
-            if claimed.contains_key(&unique) {
+            if claimed.contains_key(&claim_key(&unique)) {
                 return Claim::Duplicate; // the same URL again (or a 1 in 4 billion clash)
             }
             let clashes_with = owner.clone();
-            claimed.insert(unique, url.clone());
+            claimed.insert(claim_key(&unique), url.clone());
             renamed.lock().unwrap().insert(url.clone());
             Claim::Renamed {
                 clashes_with,
@@ -461,7 +467,7 @@ where
     // Keyed by destination file: URLs that map to the same local file (`/` and `/index.html`)
     // are fetched only once, never concurrently. Query strings are part of the file name.
     // A different URL with the same file name (`/a b.txt`, `/a_b.txt`) is saved under another.
-    let mut claimed: HashMap<PathBuf, Url> = HashMap::new();
+    let mut claimed: HashMap<String, Url> = HashMap::new();
     let renamed: Mutex<HashSet<Url>> = Mutex::new(HashSet::new());
     let mut by_level: BTreeMap<u32, Vec<Url>> = BTreeMap::new();
 

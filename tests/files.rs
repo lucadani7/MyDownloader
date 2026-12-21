@@ -807,17 +807,17 @@ async fn style_sheets_and_their_neighbours_are_rewritten_for_offline_use() {
 #[tokio::test]
 async fn two_different_urls_with_the_same_file_name_both_get_saved() {
     let server = TestServer::start(make_body(10), "\"main\"").await;
-    // `~` and `$` are replaced by `_` in file names, so all three would be `a_b.txt`
+    // `:` and `*` are replaced by `_` in file names, so all three would be `a_b.txt`
     server.add_route(
         "/index.html",
         HTML,
-        br#"<a href="a_b.txt">1</a> <a href="a~b.txt">2</a> <a href="a$b.txt">3</a>
+        br#"<a href="a_b.txt">1</a> <a href="a%3Ab.txt">2</a> <a href="a%2Ab.txt">3</a>
             <a href="/">root</a> <a href="/index.html">same as root</a> <a href="/index.html#x">x</a>"#
             .to_vec(),
     );
     server.add_route("/a_b.txt", BIN, b"first".to_vec());
-    server.add_route("/a~b.txt", BIN, b"second".to_vec());
-    server.add_route("/a$b.txt", BIN, b"third".to_vec());
+    server.add_route("/a%3Ab.txt", BIN, b"second".to_vec());
+    server.add_route("/a%2Ab.txt", BIN, b"third".to_vec());
     let dir = tempfile::tempdir().unwrap();
 
     let (s, lines) = run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
@@ -842,7 +842,7 @@ async fn two_different_urls_with_the_same_file_name_both_get_saved() {
     );
     // each URL is recorded with the file it really went to, and the copy verifies
     let manifest = manifest_of(dir.path());
-    let second = manifest.get(&server.url("/a~b.txt")).unwrap();
+    let second = manifest.get(&server.url("/a%3Ab.txt")).unwrap();
     assert_ne!(second.path, "127.0.0.1/a_b.txt");
     assert!(manifest::verify(dir.path()).unwrap().is_clean());
 }
@@ -853,16 +853,16 @@ async fn a_renamed_file_keeps_its_name_when_the_crawl_is_synced() {
     server.add_route_with_validators(
         "/index.html",
         HTML,
-        br#"<a href="a_b.txt">1</a> <a href="a~b.txt">2</a>"#.to_vec(),
+        br#"<a href="a_b.txt">1</a> <a href="a%3Ab.txt">2</a>"#.to_vec(),
         Some("\"i\""),
         None,
     );
     server.add_route_with_validators("/a_b.txt", BIN, b"first".to_vec(), Some("\"1\""), None);
-    server.add_route_with_validators("/a~b.txt", BIN, b"second".to_vec(), Some("\"2\""), None);
+    server.add_route_with_validators("/a%3Ab.txt", BIN, b"second".to_vec(), Some("\"2\""), None);
     let dir = tempfile::tempdir().unwrap();
     run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
     let before = manifest_of(dir.path())
-        .get(&server.url("/a~b.txt"))
+        .get(&server.url("/a%3Ab.txt"))
         .unwrap()
         .path
         .clone();
@@ -874,11 +874,63 @@ async fn a_renamed_file_keeps_its_name_when_the_crawl_is_synced() {
         "{lines:?}"
     );
     let after = manifest_of(dir.path())
-        .get(&server.url("/a~b.txt"))
+        .get(&server.url("/a%3Ab.txt"))
         .unwrap()
         .path
         .clone();
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn unusual_names_are_kept_readable_and_linked_correctly() {
+    let server = TestServer::start(make_body(10), "\"main\"").await;
+    server.add_route(
+        "/index.html",
+        HTML,
+        r#"<a href="Raport%20final%20%231.pdf">r</a> <a href="%C8%9Bar%C4%83.txt">t</a>
+           <a href="Case.txt">c1</a> <a href="case.txt">c2</a> <a href="/nul">n</a>"#
+            .as_bytes()
+            .to_vec(),
+    );
+    server.add_route("/Raport%20final%20%231.pdf", BIN, b"pdf".to_vec());
+    server.add_route("/%C8%9Bar%C4%83.txt", BIN, "ț".as_bytes().to_vec());
+    server.add_route("/Case.txt", BIN, b"upper".to_vec());
+    server.add_route("/case.txt", BIN, b"lower".to_vec());
+    server.add_route("/nul", BIN, b"reserved".to_vec());
+    let dir = tempfile::tempdir().unwrap();
+
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 1, |c| {
+        c.rewrite_links = true;
+    })
+    .await;
+    assert_eq!((s.downloaded, s.failed), (6, 0), "{lines:?}");
+
+    let host = dir.path().join("127.0.0.1");
+    // a name a person can read, not `Raport_20final_20_231.pdf`
+    assert_eq!(
+        std::fs::read(host.join("Raport final #1.pdf")).unwrap(),
+        b"pdf"
+    );
+    assert!(host.join("țară.txt").is_file());
+    // a name Windows would refuse
+    assert_eq!(std::fs::read(host.join("_nul")).unwrap(), b"reserved");
+    // `Case.txt` and `case.txt` are one file on a Mac, so they must not share a name
+    let names: Vec<String> = std::fs::read_dir(&host)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase())
+        .filter(|n| n.starts_with("case"))
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_ne!(names[0], names[1]);
+
+    // the rewritten page links to them in a form a browser reads back correctly
+    let page = read(dir.path(), "index.html");
+    assert!(
+        page.contains(r#"href="Raport%20final%20%231.pdf""#),
+        "{page}"
+    );
+    assert!(page.contains(r#"href="%C8%9Bar%C4%83.txt""#), "{page}");
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
 }
 
 #[tokio::test]

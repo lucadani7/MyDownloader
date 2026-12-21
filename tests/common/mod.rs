@@ -517,11 +517,11 @@ pub fn client() -> mydownloader::http::Client {
         .unwrap_or_default();
     // `None`: whatever proxy variables the machine running the tests has, the tests talk to
     // the local test server directly (otherwise the native engine would quietly use reqwest)
-    Client::with_proxy_var(
+    Client::with_env(
         engine,
         "MyDownloader-tests",
         std::time::Duration::from_secs(15),
-        None,
+        |_| None,
     )
     .unwrap()
 }

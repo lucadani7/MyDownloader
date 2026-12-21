@@ -23,6 +23,7 @@ use reqwest::StatusCode;
 use url::Url;
 
 use crate::native;
+use crate::proxy::ProxyConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Engine {
@@ -104,14 +105,14 @@ pub struct Shared {
     fallback_hosts: Mutex<HashSet<String>>,
     /// Messages for the user, not yet shown.
     notes: Mutex<Vec<String>>,
-    /// The environment variable that configures a proxy, if one is set. The native client
-    /// cannot talk to a proxy, so `reqwest` (which can, and honors `NO_PROXY`) serves everything.
-    proxy_var: Option<String>,
+    /// Why the native client cannot use the configured proxy (a `socks5://` one, say), if so.
+    /// `reqwest` then serves every request.
+    unsupported_proxy: Option<String>,
 }
 
 impl Shared {
     fn uses_fallback(&self, site: &str) -> bool {
-        self.proxy_var.is_some() || self.fallback_hosts.lock().unwrap().contains(site)
+        self.unsupported_proxy.is_some() || self.fallback_hosts.lock().unwrap().contains(site)
     }
 
     /// Remembers that `site` goes to `reqwest` from now on. The user is told once per site.
@@ -123,28 +124,6 @@ impl Shared {
             ));
         }
     }
-}
-
-/// The proxy variables `reqwest` honors, in the order we look at them.
-const PROXY_VARS: [&str; 6] = [
-    "HTTPS_PROXY",
-    "https_proxy",
-    "HTTP_PROXY",
-    "http_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-];
-
-/// The first proxy variable that is set to something, in the real environment.
-fn proxy_var_in_use() -> Option<String> {
-    first_proxy_var(|name| std::env::var(name).ok())
-}
-
-fn first_proxy_var(get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    PROXY_VARS
-        .into_iter()
-        .find(|name| get(name).is_some_and(|value| !value.trim().is_empty()))
-        .map(str::to_string)
 }
 
 /// `host:port` of a URL, the unit the fallback works on.
@@ -186,17 +165,22 @@ impl Client {
         user_agent: &str,
         connect_timeout: Duration,
     ) -> anyhow::Result<Self> {
-        Self::with_proxy_var(engine, user_agent, connect_timeout, proxy_var_in_use())
+        Self::with_env(engine, user_agent, connect_timeout, |name| {
+            std::env::var(name).ok()
+        })
     }
 
-    /// Like [`Client::new`], but says which proxy variable is set instead of looking at the
-    /// environment (`None`: no proxy). With the native engine, a proxy means that `reqwest`
-    /// does all the work and the user gets a notice.
-    pub fn with_proxy_var(
+    /// Like [`Client::new`], but reads the proxy settings (`HTTPS_PROXY`, `NO_PROXY`, ...)
+    /// through `env` instead of the real environment; `|_| None` means no proxy at all.
+    ///
+    /// The native engine connects to `http://` proxies itself. For a proxy it cannot use
+    /// (`socks5://`, `https://`) it leaves every request to `reqwest` and says so (see
+    /// [`Client::proxy_notice`]).
+    pub fn with_env(
         engine: Engine,
         user_agent: &str,
         connect_timeout: Duration,
-        proxy_var: Option<String>,
+        env: impl Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
         let reqwest = reqwest::Client::builder()
             .user_agent(user_agent)
@@ -204,17 +188,24 @@ impl Client {
             .build()?;
         Ok(match engine {
             Engine::Reqwest => Client::Reqwest(reqwest),
-            Engine::Native => Client::Native(NativeWithFallback {
-                native: native::Client::builder()
-                    .user_agent(user_agent)
-                    .connect_timeout(connect_timeout)
-                    .build()?,
-                fallback: reqwest,
-                shared: Arc::new(Shared {
-                    proxy_var,
-                    ..Shared::default()
-                }),
-            }),
+            Engine::Native => {
+                let (proxies, unsupported_proxy) = match ProxyConfig::from_env(env) {
+                    Ok(proxies) => (proxies, None),
+                    Err(why) => (ProxyConfig::default(), Some(why)),
+                };
+                Client::Native(NativeWithFallback {
+                    native: native::Client::builder()
+                        .user_agent(user_agent)
+                        .connect_timeout(connect_timeout)
+                        .proxies(proxies)
+                        .build()?,
+                    fallback: reqwest,
+                    shared: Arc::new(Shared {
+                        unsupported_proxy,
+                        ..Shared::default()
+                    }),
+                })
+            }
         })
     }
 
@@ -235,15 +226,12 @@ impl Client {
     }
 
     /// A message to show once, right after the client was made, if the native engine was
-    /// asked for but a proxy is configured (so `reqwest` does all the work).
+    /// asked for but the configured proxy is one it cannot use (so `reqwest` does all the work).
     pub fn proxy_notice(&self) -> Option<String> {
         match self {
             Client::Reqwest(_) => None,
-            Client::Native(n) => n.shared.proxy_var.as_ref().map(|name| {
-                format!(
-                    "{name} is set and the built-in HTTP client does not support proxies; \
-                     using reqwest for every request"
-                )
+            Client::Native(n) => n.shared.unsupported_proxy.as_ref().map(|why| {
+                format!("{why}; the built-in HTTP client cannot use it, so reqwest is used for every request")
             }),
         }
     }
@@ -425,35 +413,6 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_first_proxy_variable_with_a_value_is_found() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| v.to_string())
-            }
-        };
-        assert_eq!(first_proxy_var(env(&[])), None);
-        assert_eq!(first_proxy_var(env(&[("HTTPS_PROXY", "")])), None); // set but empty
-        assert_eq!(first_proxy_var(env(&[("HTTPS_PROXY", "  ")])), None);
-        assert_eq!(
-            first_proxy_var(env(&[("http_proxy", "http://p:3128")])).as_deref(),
-            Some("http_proxy")
-        );
-        assert_eq!(
-            first_proxy_var(env(&[
-                ("ALL_PROXY", "socks5://p"),
-                ("HTTPS_PROXY", "http://p")
-            ]))
-            .as_deref(),
-            Some("HTTPS_PROXY")
-        );
-        // NO_PROXY alone is not a proxy
-        assert_eq!(first_proxy_var(env(&[("NO_PROXY", "localhost")])), None);
-    }
 
     #[test]
     fn engine_names_round_trip() {

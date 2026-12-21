@@ -538,6 +538,258 @@ async fn unsupported_scheme_and_bad_header_are_builder_errors() {
 // TLS
 // ---------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------
+// A proxy to test against
+// ---------------------------------------------------------------------------------------------
+
+/// A small HTTP proxy: `CONNECT host:port` opens a tunnel, and a request in absolute form
+/// (`GET http://host:port/path`) is passed on in origin form. With `credentials` it answers
+/// `407` to anyone who does not send exactly `Proxy-Authorization: <credentials>`.
+struct TestProxy {
+    port: u16,
+    /// The request line of everything that reached the proxy, in order.
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl TestProxy {
+    async fn start(credentials: Option<&'static str>) -> TestProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let _ = TestProxy::serve(client, credentials, log).await;
+                });
+            }
+        });
+        TestProxy { port, seen }
+    }
+
+    fn proxy(&self) -> mydownloader::proxy::Proxy {
+        mydownloader::proxy::Proxy::parse(&format!("http://127.0.0.1:{}", self.port)).unwrap()
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    async fn serve(
+        mut client: tokio::net::TcpStream,
+        credentials: Option<&'static str>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::io::Result<()> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let text = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let first = text.lines().next().unwrap_or("").to_string();
+        log.lock().unwrap().push(first.clone());
+
+        let sent = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Proxy-Authorization: "))
+            .map(str::to_string);
+        if credentials.is_some() && sent.as_deref() != credentials {
+            client
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            return Ok(());
+        }
+
+        let mut parts = first.split_whitespace();
+        let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if method == "CONNECT" {
+            let mut upstream = tokio::net::TcpStream::connect(target).await?;
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            // whatever followed the head already belongs to the tunnel
+            upstream.write_all(&buf[head_end..]).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+        } else {
+            // absolute form: http://host:port/path -> host:port and /path
+            let rest = target.strip_prefix("http://").unwrap_or(target);
+            let (authority, path) = rest
+                .split_once('/')
+                .map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
+            let mut upstream = tokio::net::TcpStream::connect(authority).await?;
+            let origin_head = text
+                .replacen(target, &path, 1)
+                .lines()
+                .filter(|l| !l.starts_with("Proxy-Authorization"))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+                + "\r\n\r\n";
+            upstream.write_all(origin_head.as_bytes()).await?;
+            upstream.write_all(&buf[head_end..]).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+        }
+        Ok(())
+    }
+}
+
+mod proxy {
+    use super::*;
+    use mydownloader::proxy::ProxyConfig;
+
+    fn through(proxy: &TestProxy) -> Client {
+        Client::builder()
+            .user_agent("proxy-tests")
+            .proxies(ProxyConfig::all_through(proxy.proxy()))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_request_goes_to_the_proxy_in_absolute_form() {
+        let body = make_body(3_000);
+        let server = TestServer::start(body.clone(), "\"x\"").await;
+        let proxy = TestProxy::start(None).await;
+        let url = server.url("/some/file.bin?x=1");
+
+        let resp = through(&proxy).get(url.clone()).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(collect(resp).await.unwrap(), body);
+
+        assert_eq!(
+            proxy.lines(),
+            [format!("GET {url} HTTP/1.1")],
+            "the proxy was asked for the whole URL"
+        );
+        // and the server behind it saw an ordinary request
+        assert_eq!(server.requests()[0].path, "/some/file.bin?x=1");
+    }
+
+    #[tokio::test]
+    async fn the_proxy_credentials_are_sent_and_a_wrong_login_is_a_407() {
+        let server = TestServer::start(make_body(10), "\"x\"").await;
+        // Aladdin:open sesame
+        let proxy = TestProxy::start(Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")).await;
+        let url = server.url("/f");
+        let with = |login: &str| {
+            Client::builder()
+                .proxies(ProxyConfig::all_through(
+                    mydownloader::proxy::Proxy::parse(&format!(
+                        "http://{login}127.0.0.1:{}",
+                        proxy.port
+                    ))
+                    .unwrap(),
+                ))
+                .build()
+                .unwrap()
+        };
+
+        let ok = with("Aladdin:open%20sesame@")
+            .get(url.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // an answer from the proxy, not a failure of the client
+        let denied = with("").get(url).send().await.unwrap();
+        assert_eq!(denied.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+        // the credentials never reach the server behind the proxy
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hosts_in_no_proxy_are_reached_directly() {
+        let server = TestServer::start(make_body(10), "\"x\"").await;
+        let proxy = TestProxy::start(None).await;
+        let env = format!("http://127.0.0.1:{}", proxy.port);
+        let cfg = ProxyConfig::from_env(|name| match name {
+            "HTTP_PROXY" => Some(env.clone()),
+            "NO_PROXY" => Some("127.0.0.0/8".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let c = Client::builder().proxies(cfg).build().unwrap();
+        let resp = c.get(server.url("/f")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(proxy.lines().is_empty(), "{:?}", proxy.lines());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_proxy_is_a_network_error() {
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free); // nobody listens there now
+        let c = Client::builder()
+            .proxies(ProxyConfig::all_through(
+                mydownloader::proxy::Proxy::parse(&format!("127.0.0.1:{port}")).unwrap(),
+            ))
+            .build()
+            .unwrap();
+        let err = c
+            .get("http://example.invalid/".parse().unwrap())
+            .send()
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Io(_)), "{err}");
+        assert!(!err.fallback_worthy());
+    }
+
+    #[tokio::test]
+    async fn through_the_facade_an_http_proxy_is_used_by_the_native_engine() {
+        let server = TestServer::start(make_body(500), "\"x\"").await;
+        let proxy = TestProxy::start(None).await;
+        let value = format!("http://127.0.0.1:{}", proxy.port);
+        let client = AnyClient::with_env(
+            Engine::Native,
+            "facade-tests",
+            Duration::from_secs(5),
+            |n| (n == "http_proxy").then(|| value.clone()),
+        )
+        .unwrap();
+        assert_eq!(client.proxy_notice(), None);
+        let resp = client.get(server.url("/x")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(proxy.lines().len(), 1);
+        assert!(client.fallback_sites().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_socks_proxy_leaves_everything_to_reqwest_with_a_notice() {
+        let body = make_body(5_000);
+        let server = TestServer::start(vec![], "\"x\"").await;
+        // the built-in client would refuse this one, so reaching it proves reqwest was used
+        server.add_raw("/huge.bin", {
+            let big = "a".repeat(20_000);
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nX-Huge: {big}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(&body);
+            out
+        });
+        let client = AnyClient::with_env(
+            Engine::Native,
+            "facade-tests",
+            Duration::from_secs(5),
+            |n| (n == "ALL_PROXY").then(|| "socks5://user:secret@127.0.0.1:1".to_string()),
+        )
+        .unwrap();
+        let note = client.proxy_notice().expect("a notice");
+        assert!(note.contains("ALL_PROXY") && note.contains("socks5") && note.contains("reqwest"));
+        assert!(!note.contains("secret"), "{note}");
+        let resp = client.get(server.url("/huge.bin")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
 mod tls {
     use super::*;
     use std::sync::Arc;
@@ -603,6 +855,69 @@ mod tls {
     }
 
     #[tokio::test]
+    async fn https_goes_through_a_connect_tunnel() {
+        let (port, cert) = start().await;
+        let proxy = TestProxy::start(None).await;
+        let c = Client::builder()
+            .add_root_certificate(cert)
+            .proxies(mydownloader::proxy::ProxyConfig::all_through(proxy.proxy()))
+            .build()
+            .unwrap();
+        let resp = c
+            .get(format!("https://127.0.0.1:{port}/").parse().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(collect(resp).await.unwrap(), b"hello over TLS");
+        // the proxy only saw the tunnel being asked for; the request inside it is TLS
+        assert_eq!(
+            proxy.lines(),
+            [format!("CONNECT 127.0.0.1:{port} HTTP/1.1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_certificate_is_still_checked_inside_the_tunnel() {
+        let (port, _cert) = start().await;
+        let proxy = TestProxy::start(None).await;
+        let c = Client::builder()
+            .proxies(mydownloader::proxy::ProxyConfig::all_through(proxy.proxy()))
+            .build()
+            .unwrap();
+        let err = c
+            .get(format!("https://127.0.0.1:{port}/").parse().unwrap())
+            .send()
+            .await
+            .err()
+            .expect("a proxy must not make a bad certificate acceptable");
+        assert!(matches!(err, Error::Tls(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_refuses_the_tunnel_is_reported_with_its_answer() {
+        let (port, cert) = start().await;
+        let proxy = TestProxy::start(Some("Basic eDp5")).await; // x:y, which we do not send
+        let c = Client::builder()
+            .add_root_certificate(cert)
+            .proxies(mydownloader::proxy::ProxyConfig::all_through(proxy.proxy()))
+            .build()
+            .unwrap();
+        let err = c
+            .get(format!("https://127.0.0.1:{port}/").parse().unwrap())
+            .send()
+            .await
+            .err()
+            .unwrap();
+        let text = err.to_string();
+        assert!(matches!(err, Error::Io(_)), "{text}");
+        assert!(
+            text.contains("407") && text.contains("user:password@"),
+            "{text}"
+        );
+        assert!(!err.fallback_worthy());
+    }
+
+    #[tokio::test]
     async fn an_untrusted_certificate_is_refused() {
         let (port, _cert) = start().await;
         // the default client only trusts the public root certificates
@@ -639,8 +954,8 @@ fn engines() -> [AnyClient; 2] {
     let ua = "parity-tests";
     let t = Duration::from_secs(15);
     [
-        AnyClient::with_proxy_var(Engine::Reqwest, ua, t, None).unwrap(),
-        AnyClient::with_proxy_var(Engine::Native, ua, t, None).unwrap(),
+        AnyClient::with_env(Engine::Reqwest, ua, t, |_| None).unwrap(),
+        AnyClient::with_env(Engine::Native, ua, t, |_| None).unwrap(),
     ]
 }
 
@@ -794,56 +1109,13 @@ mod fallback {
     }
 
     fn native_client() -> AnyClient {
-        AnyClient::with_proxy_var(
+        AnyClient::with_env(
             Engine::Native,
             "fallback-tests",
             Duration::from_secs(15),
-            None,
+            |_| None,
         )
         .unwrap()
-    }
-
-    #[tokio::test]
-    async fn with_a_proxy_configured_reqwest_serves_everything_and_the_user_is_told() {
-        let body = make_body(5_000);
-        let server = TestServer::start(vec![], "\"x\"").await;
-        // the built-in client would refuse this one, so reaching it proves reqwest was used
-        server.add_raw("/huge.bin", response_with_huge_header(&body));
-        let client = AnyClient::with_proxy_var(
-            Engine::Native,
-            "proxy-tests",
-            Duration::from_secs(15),
-            Some("HTTPS_PROXY".to_string()),
-        )
-        .unwrap();
-        assert_eq!(client.engine(), Engine::Native);
-        let note = client.proxy_notice().expect("a notice about the proxy");
-        assert!(
-            note.contains("HTTPS_PROXY") && note.contains("reqwest"),
-            "{note}"
-        );
-
-        let notices = Notices::default();
-        let dir = tempfile::tempdir().unwrap();
-        let fetched = fetch_with(
-            &client,
-            &server.url("/huge.bin"),
-            dir.path(),
-            &notices,
-            &FetchOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read(fetched.path).unwrap(), body);
-        // nothing "failed over": it was never the native client's job
-        assert!(notices.0.lock().unwrap().is_empty());
-        assert!(client.fallback_sites().is_empty());
-
-        // without a proxy there is no such notice
-        let plain =
-            AnyClient::with_proxy_var(Engine::Native, "proxy-tests", Duration::from_secs(15), None)
-                .unwrap();
-        assert_eq!(plain.proxy_notice(), None);
     }
 
     /// A header line longer than the 16 KiB the built-in client accepts (think of a huge

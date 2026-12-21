@@ -650,7 +650,7 @@ impl App {
                 ui.checkbox(&mut self.native_engine, "Use the built-in HTTP client")
                     .on_hover_text(
                         "Our own HTTP/1.1 implementation instead of the reqwest library. \
-                         No HTTP/2. With a proxy configured, reqwest is used instead.",
+                         No HTTP/2. Uses http:// proxies from the environment (HTTPS_PROXY, NO_PROXY...); other kinds of proxy are left to reqwest.",
                     );
                 ui.horizontal(|ui| {
                     ui.label("Retries");

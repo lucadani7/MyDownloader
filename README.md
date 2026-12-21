@@ -77,10 +77,16 @@ start host; files they link to are downloaded wherever they live. `--any-host` l
 
 Files are saved as `<out>/<host>/<path of the URL>`. A URL ending in `/` is saved as
 `index.html`. When a URL has a query string, a short hash of it is added to the file name
-(`page.html?id=2` becomes `page-1a2b3c4d.html`), so different queries do not overwrite each other. If two different URLs would end up with the same
-file name (`/a~b.txt` and `/a_b.txt`, because unusual characters become `_`), the first keeps the
-plain name, the other gets a short tag from its URL (`a_b-1f2e3d4c.txt`), and a note says so. `/` and
-`/index.html` are the same file and are downloaded once.
+(`page.html?id=2` becomes `page-1a2b3c4d.html`), so different queries do not overwrite each other. 
+Names stay as close to the URL as a file system allows: `%20` becomes a space (`Raport final.pdf`),
+and letters of any language are kept (`țară.txt`). Only what cannot be in a file name is replaced with
+`_`: `/ \ : * ? " < > |` and control characters. Names Windows reserves (`CON`, `NUL`, `COM1`...) get a
+`_` in front, trailing dots and spaces are removed, and a name over 200 bytes is shortened and tagged.
+If two different URLs would still end up with the same file name (`/a%3Ab.txt` and `/a_b.txt`, or
+`Report.pdf` and `report.pdf`, which are one file on a Mac or on Windows), the first keeps the plain
+name, the other gets a short tag from its URL (`a_b-1f2e3d4c.txt`), and a note says so. `/` and
+`/index.html` are the same file and are downloaded once. With `--rewrite-links` the links to such
+files are written percent-encoded (`Raport%20final.pdf`), so a browser finds them.
 
 ## Desktop app
 
@@ -191,7 +197,7 @@ Everything above the network goes through `src/http.rs`, which is one client typ
   end of the body the way RFC 9112 says (`Content-Length`, `Transfer-Encoding: chunked`, or the
   connection closing). It follows redirects, keeps connections alive in a small per-host pool,
   times out stalled reads, and treats a body that ends early as an error, which is what resuming
-  depends on. No HTTP/2, no proxy support, no compression.
+  depends on. It speaks through `http://` proxies (below). No HTTP/2, no compression.
 
 ```
 mydownloader --engine native https://example.com/file.bin
@@ -200,9 +206,16 @@ mydownloader --engine native https://example.com/file.bin
 If a server answers in a way the native client rejects (a header line over 16 KiB, a chunk size
 written oddly, a TLS failure), the request is repeated with `reqwest`, that site is served by
 `reqwest` from then on, and the user sees a note (`note: ...` on the command line, `Note: ...` in the
-GUI log). Network failures and timeouts do not trigger this. The same happens, for every request, when
-a proxy is configured (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`): the native client cannot talk to a
-proxy, so `reqwest` does the work and a note says so at the start.
+GUI log). Network failures and timeouts do not trigger this.
+
+**Proxies.** Both engines read `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` (also in lowercase) and
+`NO_PROXY` (`*`, `example.com`, `.example.com`, an address, or a network like `10.0.0.0/8`). The native
+client implements the protocol side itself: an `https://` URL asks the proxy for a tunnel with
+`CONNECT host:port`, and the TLS handshake then happens through it, with the real server, so the
+certificate is still checked; an `http://` URL is sent to the proxy as a request that names the whole
+URL (`GET http://host/path`). `http://user:password@proxy:3128` adds `Proxy-Authorization: Basic`. A
+proxy of a kind it cannot use (`socks5://`, `https://`) is left to `reqwest` for every request, with a
+note at the start.
 
 In the desktop app it is the checkbox "Use the built-in HTTP client" under *Speed, politeness and filters*.
 
@@ -252,7 +265,8 @@ src/extract.rs    link extraction from HTML and CSS
 src/checksums.rs  SHA256SUMS lists: parsing, matching by name, loading
 src/segmented.rs  parallel segments with per-segment resume
 src/http.rs       one HTTP client type over two engines
-src/native.rs     HTTP/1.1 client written from scratch (TCP, TLS, chunked, redirects, keep-alive)
+src/native.rs     HTTP/1.1 client written from scratch (TCP, TLS, chunked, redirects, keep-alive, proxies)
+src/proxy.rs      proxy settings from the environment, NO_PROXY matching
 src/polite.rs     retry policy, Retry-After, per-host pacing, speed limit
 src/robots.rs     robots.txt parsing and cache
 src/filters.rs    include/exclude patterns and size limit
@@ -274,10 +288,13 @@ and the desktop app are thin front ends on top of it.
 - The speed limit counts the bytes of the downloaded files; HTTP headers and `HEAD` or `robots.txt`
   requests are not counted.
 - Links created by JavaScript are not seen (that would take a real browser).
-- Files that differ only in unusual characters of their names are told apart by a tag, so their names
-  are less readable; `/` and `/index.html` are one file.
-- The `native` engine speaks HTTP/1.1 only; with a proxy configured it leaves everything to `reqwest`.
-  A connection that fails because of the proxy is a network failure, so it does not fall back.
+- Files whose names would clash (only in a character a file system refuses, or only in letter case)
+  are told apart by a tag, so those names are less readable; `/` and `/index.html` are one file.
+- Names changed in this version for URLs with spaces, `%XX` escapes or other symbols: a download made
+  with an earlier version is fetched again under the new name (the old file stays on disk).
+- The `native` engine speaks HTTP/1.1 only, and only `http://` proxies; SOCKS and `https://` proxies
+  are left to `reqwest`. A connection that fails because of the proxy is a network failure, so it does
+  not fall back.
 
 ## License
 
