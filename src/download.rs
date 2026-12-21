@@ -62,7 +62,10 @@ fn fnv1a(text: &str) -> u32 {
 /// is inserted before the extension (`page.html?id=2` -> `page-1a2b3c4d.html`), so URLs
 /// that differ only in their query do not overwrite each other.
 pub fn file_name_from_url(url: &Url) -> String {
-    let raw = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
+    let raw = url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("");
     let mut name = sanitize_component(raw);
     // avoid ".", ".." and empty names
     if name.is_empty() || name.chars().all(|c| c == '.') {
