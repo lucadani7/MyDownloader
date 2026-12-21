@@ -85,12 +85,17 @@ struct Args {
     #[arg(long, value_name = "HEX", value_parser = parse_sha256)]
     sha256: Option<String>,
 
+    /// A list of SHA-256 sums in the format of `sha256sum` (a `SHA256SUMS` file, or its URL).
+    /// Every downloaded file named in it is checked, and deleted if it does not match.
+    #[arg(long, value_name = "FILE_OR_URL")]
+    checksums: Option<String>,
+
     /// When done, make the links in the saved pages point at the saved files (offline browsing)
     #[arg(long)]
     rewrite_links: bool,
 
     /// Check the files in the output directory against their recorded SHA-256, then exit
-    #[arg(long, conflicts_with_all = ["url", "sync", "sha256", "rewrite_links"])]
+    #[arg(long, conflicts_with_all = ["url", "sync", "sha256", "checksums", "rewrite_links"])]
     verify: bool,
 
     /// HTTP client to use: `reqwest` (the library) or `native` (our own HTTP/1.1 client)
@@ -231,6 +236,17 @@ async fn main() -> Result<()> {
         Duration::from_secs(15),
     )?;
 
+    let checksums = match &args.checksums {
+        Some(source) => {
+            let list = mydownloader::checksums::load(source, &client).await?;
+            eprintln!("note: {} checksums loaded from {source}", list.len());
+            list
+        }
+        None => Default::default(),
+    };
+    if let Some(note) = client.proxy_notice() {
+        eprintln!("note: {note}");
+    }
     let filters = Filters::new(&args.include, &args.exclude, args.max_size)?;
     let cfg = Config {
         max_depth: args.depth,
@@ -249,6 +265,7 @@ async fn main() -> Result<()> {
         rate_limit: args.limit_rate,
         sync: args.sync,
         expect_sha256: args.sha256,
+        checksums,
         rewrite_links: args.rewrite_links,
     };
     let reporter = CliReporter::new();

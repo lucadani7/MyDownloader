@@ -14,7 +14,8 @@
 use crate::events::{NoReporter, Reporter, Update};
 use crate::http::Client;
 use crate::polite::{
-    describe, is_retryable_status, retry_after, Pacer, RateLimiter, RetryPolicy, Transient,
+    describe, is_retryable_status, random_unit, retry_after, Pacer, RateLimiter, RetryPolicy,
+    Transient,
 };
 use crate::segmented;
 use anyhow::{bail, Result};
@@ -106,14 +107,28 @@ pub fn file_name_from_url(url: &Url) -> String {
 
     match url.query().filter(|q| !q.is_empty()) {
         None => name,
-        Some(query) => {
-            let tag = format!("-{:08x}", fnv1a(query));
-            match name.rfind('.') {
-                Some(dot) if dot > 0 => format!("{}{}{}", &name[..dot], tag, &name[dot..]),
-                _ => format!("{name}{tag}"),
-            }
-        }
+        Some(query) => with_tag(&name, &format!("-{:08x}", fnv1a(query))),
     }
+}
+
+/// `name` with `tag` before the extension: `a.txt` and `-1f` -> `a-1f.txt`.
+fn with_tag(name: &str, tag: &str) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{}{}{}", &name[..dot], tag, &name[dot..]),
+        _ => format!("{name}{tag}"),
+    }
+}
+
+/// Like [`file_name_from_url`], with a tag made from the whole URL added. Used for a URL
+/// whose plain name is already taken by a different URL (`/a~b.txt` and `/a_b.txt` are both
+/// `a_b.txt`, because `~` is replaced). The same URL always gets the same name, so a resumed download finds its file.
+pub fn unique_file_name_from_url(url: &Url) -> String {
+    let mut whole = url.clone();
+    whole.set_fragment(None);
+    with_tag(
+        &file_name_from_url(url),
+        &format!("-{:08x}", fnv1a(whole.as_str())),
+    )
 }
 
 /// ETag takes priority; otherwise fall back to Last-Modified.
@@ -160,6 +175,8 @@ pub struct FetchOptions {
     /// A copy of the file is already on disk: ask the server whether it changed. If not,
     /// the answer is a short `304` and nothing is downloaded (see [`Fetched::not_modified`]).
     pub validators: Option<Validators>,
+    /// Save under [`unique_file_name_from_url`] instead of [`file_name_from_url`].
+    pub unique_name: bool,
 }
 
 impl Default for FetchOptions {
@@ -172,6 +189,7 @@ impl Default for FetchOptions {
             min_segment_size: 1 << 20,
             rate_limit: None,
             validators: None,
+            unique_name: false,
         }
     }
 }
@@ -234,7 +252,7 @@ pub async fn fetch_with(
             });
         }
         let delay = server_delay
-            .unwrap_or_else(|| opts.retry.backoff(attempt))
+            .unwrap_or_else(|| opts.retry.backoff_with_jitter(attempt, random_unit()))
             .min(opts.retry.max_delay);
         reporter.report(Update::Retrying {
             url: url.clone(),
@@ -266,25 +284,22 @@ async fn fetch_once(
     reporter: &dyn Reporter,
     opts: &FetchOptions,
 ) -> Result<Fetched> {
-    let name = file_name_from_url(url);
+    let name = if opts.unique_name {
+        unique_file_name_from_url(url)
+    } else {
+        file_name_from_url(url)
+    };
     // Several connections, if asked for and possible; otherwise (or to continue a download
     // started over one connection) the plain way below
     let final_path = out_dir.join(&name);
     let part_path = out_dir.join(format!("{name}.part"));
     let meta_path = out_dir.join(format!("{name}.part.meta"));
 
-    // A conditional request ("has it changed?") is a single plain GET. A download that was
-    // already started in segments is still continued as such.
-    let leftovers = fs::metadata(&part_path).await.is_ok()
-        || fs::metadata(out_dir.join(format!("{name}.part.segs")))
-            .await
-            .is_ok();
-    if opts.validators.is_none() || leftovers {
-        if let Some(fetched) =
-            segmented::try_fetch(client, url, out_dir, &name, reporter, opts).await?
-        {
-            return Ok(fetched);
-        }
+    // With several connections the probe of `segmented` also asks "has it changed?" (a
+    // conditional HEAD); when it cannot split the file, the plain GET below asks again.
+    if let Some(fetched) = segmented::try_fetch(client, url, out_dir, &name, reporter, opts).await?
+    {
+        return Ok(fetched);
     }
 
     // How many bytes we already have, and the validator saved earlier
@@ -475,6 +490,25 @@ mod tests {
         assert_eq!(file_name_from_url(&u), "index.html");
         let u = Url::parse("https://example.com/a/%2e%2e").unwrap();
         assert_ne!(file_name_from_url(&u), "..");
+    }
+
+    #[test]
+    fn a_unique_name_is_stable_and_differs_for_different_urls() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let a = unique_file_name_from_url(&u("http://h/a~b.txt"));
+        let b = unique_file_name_from_url(&u("http://h/a_b.txt"));
+        assert_eq!(file_name_from_url(&u("http://h/a~b.txt")), "a_b.txt");
+        assert_eq!(file_name_from_url(&u("http://h/a_b.txt")), "a_b.txt");
+        assert!(a.starts_with("a_b-") && a.ends_with(".txt"), "{a}");
+        assert_ne!(a, b);
+        // stable, and the fragment is no part of it
+        assert_eq!(a, unique_file_name_from_url(&u("http://h/a~b.txt#x")));
+        // no extension: the tag goes last
+        let c = unique_file_name_from_url(&u("http://h/README"));
+        assert!(
+            c.starts_with("README-") && c.len() == "README-".len() + 8,
+            "{c}"
+        );
     }
 
     #[test]

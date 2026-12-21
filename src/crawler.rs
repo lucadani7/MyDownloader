@@ -25,11 +25,13 @@
 //! failed ones are fetched again (each file itself resumes via HTTP Range). The journal is
 //! deleted once a crawl finishes without failures.
 
+use crate::checksums::Checksums;
 use crate::download::{
-    fetch_with, file_name_from_url, sanitize_component, FetchOptions, Fetched, Refused, Validators,
+    fetch_with, file_name_from_url, sanitize_component, unique_file_name_from_url, FetchOptions,
+    Fetched, Refused, Validators,
 };
 use crate::events::{Reporter, Update};
-use crate::extract::extract_links;
+use crate::extract::{extract_css_links, extract_links};
 use crate::filters::Filters;
 use crate::http::Client;
 use crate::journal::{self, Event, Journal};
@@ -39,7 +41,7 @@ use crate::rewrite;
 use crate::robots::RobotsCache;
 use anyhow::{bail, Result};
 use futures_util::stream::{self, StreamExt};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -78,6 +80,10 @@ pub struct Config {
     /// The SHA-256 the start URL's file must have (hex, any case). A file that does not
     /// match is deleted and counts as failed.
     pub expect_sha256: Option<String>,
+    /// Expected SHA-256 sums for any file, matched by name (see [`crate::checksums`]). A file
+    /// with an entry that does not match is deleted and counts as failed; files without an
+    /// entry are not checked.
+    pub checksums: Checksums,
     /// When the crawl is done, point the links in the saved pages at the saved files.
     pub rewrite_links: bool,
 }
@@ -98,6 +104,7 @@ impl Default for Config {
             rate_limit: None,
             sync: false,
             expect_sha256: None,
+            checksums: Checksums::default(),
             rewrite_links: false,
         }
     }
@@ -147,6 +154,87 @@ fn local_path_for(url: &Url, root: &Path) -> PathBuf {
     local_dir_for(url, root).join(file_name_from_url(url))
 }
 
+/// Are these two URLs one resource that merely maps to the same file name? `/` and
+/// `/index.html` are (and `http` and `https`), `/a~b.txt` and `/a_b.txt` are not.
+fn same_resource(a: &Url, b: &Url) -> bool {
+    let parts = |u: &Url| {
+        let mut segments: Vec<String> = u
+            .path_segments()
+            .map(|s| s.map(str::to_string).collect())
+            .unwrap_or_default();
+        let last = segments.pop().unwrap_or_default();
+        // an empty name and a name of only dots are saved as `index.html`
+        let last = if last.is_empty() || last.chars().all(|c| c == '.') {
+            "index.html".to_string()
+        } else {
+            last
+        };
+        (
+            u.host_str().map(str::to_string),
+            u.port(),
+            segments,
+            last,
+            u.query().map(str::to_string),
+        )
+    };
+    parts(a) == parts(b)
+}
+
+/// How a URL fits among the files this crawl has already put on its list.
+enum Claim {
+    /// A file name nobody else uses.
+    Free,
+    /// The same resource is already on the list: skip this one.
+    Duplicate,
+    /// A different URL has the name already (`~` and `_` both end up as `_`); this one is
+    /// saved under another name.
+    Renamed { clashes_with: Url, saved_as: String },
+}
+
+/// Reserves the file `url` will be saved to. `claimed` maps files to the URL that has them;
+/// a URL that had to be renamed is added to `renamed`.
+fn claim(
+    claimed: &mut HashMap<PathBuf, Url>,
+    renamed: &Mutex<HashSet<Url>>,
+    url: &Url,
+    root: &Path,
+) -> Claim {
+    let plain = local_path_for(url, root);
+    match claimed.get(&plain) {
+        None => {
+            claimed.insert(plain, url.clone());
+            Claim::Free
+        }
+        Some(owner) if same_resource(owner, url) => Claim::Duplicate,
+        Some(owner) => {
+            let name = unique_file_name_from_url(url);
+            let unique = local_dir_for(url, root).join(&name);
+            if claimed.contains_key(&unique) {
+                return Claim::Duplicate; // the same URL again (or a 1 in 4 billion clash)
+            }
+            let clashes_with = owner.clone();
+            claimed.insert(unique, url.clone());
+            renamed.lock().unwrap().insert(url.clone());
+            Claim::Renamed {
+                clashes_with,
+                saved_as: name,
+            }
+        }
+    }
+}
+
+fn announce_rename(reporter: &dyn Reporter, url: &Url, claim: &Claim) {
+    if let Claim::Renamed {
+        clashes_with,
+        saved_as,
+    } = claim
+    {
+        reporter.report(Update::Notice {
+            text: format!("{url} has the same file name as {clashes_with}; saved as {saved_as}"),
+        });
+    }
+}
+
 fn looks_like_html(fetched: &Fetched) -> bool {
     match &fetched.content_type {
         Some(ct) => {
@@ -160,6 +248,13 @@ fn looks_like_html(fetched: &Fetched) -> bool {
     }
 }
 
+fn looks_like_css(fetched: &Fetched) -> bool {
+    match &fetched.content_type {
+        Some(ct) => ct.to_ascii_lowercase().contains("text/css"),
+        None => fetched.path.extension().and_then(|e| e.to_str()) == Some("css"),
+    }
+}
+
 /// Everything a download task needs, bundled so it can be passed around by value.
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
@@ -170,6 +265,8 @@ struct Ctx<'a> {
     robots: &'a RobotsCache,
     reporter: &'a dyn Reporter,
     manifest: &'a Mutex<Manifest>,
+    /// URLs saved under a unique name because their plain name belongs to another URL.
+    renamed: &'a Mutex<HashSet<Url>>,
 }
 
 /// What became of one URL.
@@ -205,10 +302,12 @@ async fn process(ctx: Ctx<'_>, url: &Url, level: u32) -> Result<Outcome> {
         etag: e.etag.clone(),
         last_modified: e.last_modified.clone(),
     });
+    let unique_name = ctx.renamed.lock().unwrap().contains(url);
     let conditional_opts;
-    let opts = if validators.is_some() {
+    let opts = if validators.is_some() || unique_name {
         conditional_opts = FetchOptions {
             validators,
+            unique_name,
             ..ctx.opts.clone()
         };
         &conditional_opts
@@ -228,7 +327,7 @@ async fn process(ctx: Ctx<'_>, url: &Url, level: u32) -> Result<Outcome> {
 
     let expand = level < ctx.cfg.max_depth
         && (ctx.cfg.any_host || url.host_str() == ctx.start_host)
-        && looks_like_html(&fetched);
+        && (looks_like_html(&fetched) || looks_like_css(&fetched));
 
     // The server says our copy is current: no download, and the links we saved still count
     if fetched.not_modified {
@@ -250,15 +349,21 @@ async fn process(ctx: Ctx<'_>, url: &Url, level: u32) -> Result<Outcome> {
     })
     .await??;
 
-    if level == 0 {
-        if let Some(expected) = &ctx.cfg.expect_sha256 {
-            if !expected.eq_ignore_ascii_case(&sha256) {
-                let _ = tokio::fs::remove_file(&fetched.path).await;
-                bail!(
-                    "checksum mismatch: expected SHA-256 {}, got {sha256}; the file was removed",
-                    expected.to_ascii_lowercase()
-                );
-            }
+    let expected = [
+        ctx.cfg.expect_sha256.as_deref().filter(|_| level == 0),
+        // the name may be on the final URL after a redirect (`get.php?f=1` -> `/app.tar.gz`)
+        ctx.cfg
+            .checksums
+            .lookup(url)
+            .or_else(|| ctx.cfg.checksums.lookup(&fetched.final_url)),
+    ];
+    for expected in expected.into_iter().flatten() {
+        if !expected.eq_ignore_ascii_case(&sha256) {
+            let _ = tokio::fs::remove_file(&fetched.path).await;
+            bail!(
+                "checksum mismatch: expected SHA-256 {}, got {sha256}; the file was removed",
+                expected.to_ascii_lowercase()
+            );
         }
     }
 
@@ -267,6 +372,9 @@ async fn process(ctx: Ctx<'_>, url: &Url, level: u32) -> Result<Outcome> {
     let all_links = if looks_like_html(&fetched) {
         let bytes = tokio::fs::read(&fetched.path).await?;
         extract_links(&fetched.final_url, &String::from_utf8_lossy(&bytes))
+    } else if looks_like_css(&fetched) {
+        let bytes = tokio::fs::read(&fetched.path).await?;
+        extract_css_links(&fetched.final_url, &String::from_utf8_lossy(&bytes))
     } else {
         Vec::new()
     };
@@ -352,15 +460,19 @@ where
     let mut summary = Summary::default();
     // Keyed by destination file: URLs that map to the same local file (`/` and `/index.html`)
     // are fetched only once, never concurrently. Query strings are part of the file name.
-    let mut visited: HashSet<PathBuf> = HashSet::new();
+    // A different URL with the same file name (`/a b.txt`, `/a_b.txt`) is saved under another.
+    let mut claimed: HashMap<PathBuf, Url> = HashMap::new();
+    let renamed: Mutex<HashSet<Url>> = Mutex::new(HashSet::new());
     let mut by_level: BTreeMap<u32, Vec<Url>> = BTreeMap::new();
 
     let mut journal = match previous {
         Some(prev) => {
             for (url, level) in prev.queued {
-                if !visited.insert(local_path_for(&url, &cfg.out)) {
+                let claim = claim(&mut claimed, &renamed, &url, &cfg.out);
+                if matches!(claim, Claim::Duplicate) {
                     continue;
                 }
+                announce_rename(reporter, &url, &claim);
                 if prev.done.contains(&url) {
                     summary.skipped += 1;
                 } else {
@@ -385,7 +497,7 @@ where
                 url: start.clone(),
                 level: 0,
             })?;
-            visited.insert(local_path_for(&start, &cfg.out));
+            claim(&mut claimed, &renamed, &start, &cfg.out);
             by_level.entry(0).or_default().push(start);
             j
         }
@@ -411,6 +523,7 @@ where
         robots: &robots,
         reporter,
         manifest: &manifest,
+        renamed: &renamed,
     };
 
     'levels: for level in 0..=cfg.max_depth {
@@ -450,7 +563,8 @@ where
                     // Journal the discovered links first, then mark this URL as done
                     for link in links {
                         let link = normalize(link);
-                        if !visited.insert(local_path_for(&link, &cfg.out)) {
+                        let claim = claim(&mut claimed, &renamed, &link, &cfg.out);
+                        if matches!(claim, Claim::Duplicate) {
                             continue;
                         }
                         if let Err(reason) = cfg.filters.check(&link) {
@@ -458,6 +572,7 @@ where
                             reporter.report(Update::Excluded { url: link, reason });
                             continue;
                         }
+                        announce_rename(reporter, &link, &claim);
                         journal.append(&Event::Queued {
                             url: link.clone(),
                             level: level + 1,

@@ -104,11 +104,14 @@ pub struct Shared {
     fallback_hosts: Mutex<HashSet<String>>,
     /// Messages for the user, not yet shown.
     notes: Mutex<Vec<String>>,
+    /// The environment variable that configures a proxy, if one is set. The native client
+    /// cannot talk to a proxy, so `reqwest` (which can, and honors `NO_PROXY`) serves everything.
+    proxy_var: Option<String>,
 }
 
 impl Shared {
     fn uses_fallback(&self, site: &str) -> bool {
-        self.fallback_hosts.lock().unwrap().contains(site)
+        self.proxy_var.is_some() || self.fallback_hosts.lock().unwrap().contains(site)
     }
 
     /// Remembers that `site` goes to `reqwest` from now on. The user is told once per site.
@@ -120,6 +123,28 @@ impl Shared {
             ));
         }
     }
+}
+
+/// The proxy variables `reqwest` honors, in the order we look at them.
+const PROXY_VARS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// The first proxy variable that is set to something, in the real environment.
+fn proxy_var_in_use() -> Option<String> {
+    first_proxy_var(|name| std::env::var(name).ok())
+}
+
+fn first_proxy_var(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    PROXY_VARS
+        .into_iter()
+        .find(|name| get(name).is_some_and(|value| !value.trim().is_empty()))
+        .map(str::to_string)
 }
 
 /// `host:port` of a URL, the unit the fallback works on.
@@ -161,6 +186,18 @@ impl Client {
         user_agent: &str,
         connect_timeout: Duration,
     ) -> anyhow::Result<Self> {
+        Self::with_proxy_var(engine, user_agent, connect_timeout, proxy_var_in_use())
+    }
+
+    /// Like [`Client::new`], but says which proxy variable is set instead of looking at the
+    /// environment (`None`: no proxy). With the native engine, a proxy means that `reqwest`
+    /// does all the work and the user gets a notice.
+    pub fn with_proxy_var(
+        engine: Engine,
+        user_agent: &str,
+        connect_timeout: Duration,
+        proxy_var: Option<String>,
+    ) -> anyhow::Result<Self> {
         let reqwest = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(connect_timeout)
@@ -173,7 +210,10 @@ impl Client {
                     .connect_timeout(connect_timeout)
                     .build()?,
                 fallback: reqwest,
-                shared: Arc::new(Shared::default()),
+                shared: Arc::new(Shared {
+                    proxy_var,
+                    ..Shared::default()
+                }),
             }),
         })
     }
@@ -191,6 +231,20 @@ impl Client {
         match self {
             Client::Reqwest(_) => Vec::new(),
             Client::Native(n) => std::mem::take(&mut *n.shared.notes.lock().unwrap()),
+        }
+    }
+
+    /// A message to show once, right after the client was made, if the native engine was
+    /// asked for but a proxy is configured (so `reqwest` does all the work).
+    pub fn proxy_notice(&self) -> Option<String> {
+        match self {
+            Client::Reqwest(_) => None,
+            Client::Native(n) => n.shared.proxy_var.as_ref().map(|name| {
+                format!(
+                    "{name} is set and the built-in HTTP client does not support proxies; \
+                     using reqwest for every request"
+                )
+            }),
         }
     }
 
@@ -371,6 +425,35 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_proxy_variable_with_a_value_is_found() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(first_proxy_var(env(&[])), None);
+        assert_eq!(first_proxy_var(env(&[("HTTPS_PROXY", "")])), None); // set but empty
+        assert_eq!(first_proxy_var(env(&[("HTTPS_PROXY", "  ")])), None);
+        assert_eq!(
+            first_proxy_var(env(&[("http_proxy", "http://p:3128")])).as_deref(),
+            Some("http_proxy")
+        );
+        assert_eq!(
+            first_proxy_var(env(&[
+                ("ALL_PROXY", "socks5://p"),
+                ("HTTPS_PROXY", "http://p")
+            ]))
+            .as_deref(),
+            Some("HTTPS_PROXY")
+        );
+        // NO_PROXY alone is not a proxy
+        assert_eq!(first_proxy_var(env(&[("NO_PROXY", "localhost")])), None);
+    }
 
     #[test]
     fn engine_names_round_trip() {

@@ -2,6 +2,7 @@
 //! resumable crawler. Front ends (CLI, GUI) live outside the library and only consume
 //! the [`events`] it emits.
 
+pub mod checksums;
 pub mod crawler;
 pub mod download;
 pub mod events;

@@ -63,6 +63,8 @@ struct State {
     /// Path -> bytes written as they are, then the connection is closed.
     raw: HashMap<String, Vec<u8>>,
     keep_alive: bool,
+    /// Answer `HEAD` with `405 Method Not Allowed`, as some servers do.
+    reject_head: bool,
     connections: usize,
 }
 
@@ -86,6 +88,7 @@ impl TestServer {
             failures: HashMap::new(),
             raw: HashMap::new(),
             keep_alive: false,
+            reject_head: false,
             connections: 0,
         }));
 
@@ -189,6 +192,10 @@ impl TestServer {
     }
 
     /// Serve several requests per connection (`Connection: keep-alive`).
+    pub fn set_reject_head(&self, on: bool) {
+        self.state.lock().unwrap().reject_head = on;
+    }
+
     pub fn set_keep_alive(&self, on: bool) {
         self.state.lock().unwrap().keep_alive = on;
     }
@@ -444,6 +451,13 @@ async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
             let keep_alive = st.keep_alive;
             let plan = if raw.is_some() {
                 None
+            } else if method == "HEAD" && st.reject_head {
+                Some(Plan {
+                    status: "405 Method Not Allowed",
+                    headers: vec![("Allow".to_string(), "GET".to_string())],
+                    body: vec![],
+                    cut_after: None,
+                })
             } else {
                 Some(build_response(
                     &mut st,
@@ -501,10 +515,13 @@ pub fn client() -> mydownloader::http::Client {
         .ok()
         .and_then(|v| v.parse::<Engine>().ok())
         .unwrap_or_default();
-    Client::new(
+    // `None`: whatever proxy variables the machine running the tests has, the tests talk to
+    // the local test server directly (otherwise the native engine would quietly use reqwest)
+    Client::with_proxy_var(
         engine,
         "MyDownloader-tests",
         std::time::Duration::from_secs(15),
+        None,
     )
     .unwrap()
 }

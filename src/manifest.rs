@@ -61,6 +61,14 @@ impl Entry {
         path
     }
 
+    /// A style sheet: its `url(...)` and `@import` links can be followed and rewritten too.
+    pub fn is_css(&self) -> bool {
+        match &self.content_type {
+            Some(ct) => ct.to_ascii_lowercase().contains("text/css"),
+            None => self.path.ends_with(".css"),
+        }
+    }
+
     pub fn is_html(&self) -> bool {
         match &self.content_type {
             Some(ct) => {

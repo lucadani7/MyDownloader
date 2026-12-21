@@ -14,6 +14,7 @@ fn quick_retries(max_attempts: u32) -> RetryPolicy {
         max_attempts,
         base_delay: Duration::from_millis(10),
         max_delay: Duration::from_secs(5),
+        jitter: 0.0,
     }
 }
 
@@ -117,6 +118,7 @@ async fn a_huge_retry_after_is_capped() {
             max_attempts: 3,
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
+            jitter: 0.0,
         },
         ..FetchOptions::default()
     };

@@ -87,6 +87,8 @@ struct App {
     rewrite_links: bool,
     /// The SHA-256 the first file must have. Not saved: it belongs to one download.
     sha256: String,
+    /// A list of expected SHA-256 sums (`SHA256SUMS`): a file or a URL. Not saved either.
+    checksums: String,
     // run state
     state: RunState,
     tx: Sender<Msg>,
@@ -228,7 +230,8 @@ fn human(bytes: u64) -> String {
 
 async fn run_crawl(
     url: Url,
-    cfg: Config,
+    mut cfg: Config,
+    checksums_source: String,
     engine: Engine,
     reporter: ChannelReporter,
     stop: Arc<Notify>,
@@ -239,6 +242,20 @@ async fn run_crawl(
         Duration::from_secs(15),
     )
     .map_err(|e| e.to_string())?;
+    if let Some(text) = client.proxy_notice() {
+        reporter.report(Update::Notice { text });
+    }
+    if !checksums_source.is_empty() {
+        cfg.checksums = mydownloader::checksums::load(&checksums_source, &client)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        reporter.report(Update::Notice {
+            text: format!(
+                "{} checksums loaded from {checksums_source}",
+                cfg.checksums.len()
+            ),
+        });
+    }
     let cancel = async move { stop.notified().await };
     crawl_with_cancel(&client, url, &cfg, &reporter, cancel)
         .await
@@ -268,6 +285,7 @@ impl App {
             sync: settings.sync,
             rewrite_links: settings.rewrite_links,
             sha256: String::new(),
+            checksums: String::new(),
             state: RunState::Idle,
             tx,
             rx,
@@ -375,6 +393,7 @@ impl App {
             rate_limit,
             sync: self.sync,
             expect_sha256,
+            checksums: Default::default(), // loaded when the crawl starts
             rewrite_links: self.rewrite_links,
         };
         self.fresh = false; // "start over" applies to one run only
@@ -389,6 +408,7 @@ impl App {
         self.stop = Some(stop.clone());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let checksums_source = self.checksums.trim().to_string();
         let engine = if self.native_engine {
             Engine::Native
         } else {
@@ -401,7 +421,14 @@ impl App {
                 ctx: ctx.clone(),
             };
             let result = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt.block_on(run_crawl(url, cfg, engine, reporter, stop)),
+                Ok(rt) => rt.block_on(run_crawl(
+                    url,
+                    cfg,
+                    checksums_source,
+                    engine,
+                    reporter,
+                    stop,
+                )),
                 Err(e) => Err(format!("could not start the async runtime: {e}")),
             };
             let _ = tx.send(Msg::Finished(result));
@@ -607,11 +634,23 @@ impl App {
                             .desired_width(300.0),
                     );
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Checksums list");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.checksums)
+                            .hint_text("optional: a SHA256SUMS file or its URL")
+                            .desired_width(300.0),
+                    )
+                    .on_hover_text(
+                        "Every downloaded file named in the list is checked against its \
+                         SHA-256, and deleted if it does not match.",
+                    );
+                });
                 ui.separator();
                 ui.checkbox(&mut self.native_engine, "Use the built-in HTTP client")
                     .on_hover_text(
                         "Our own HTTP/1.1 implementation instead of the reqwest library. \
-                         No HTTP/2 and no proxy support.",
+                         No HTTP/2. With a proxy configured, reqwest is used instead.",
                     );
                 ui.horizontal(|ui| {
                     ui.label("Retries");

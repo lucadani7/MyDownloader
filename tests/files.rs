@@ -4,6 +4,7 @@
 mod common;
 
 use common::{make_body, saved, TestServer};
+use mydownloader::checksums::Checksums;
 use mydownloader::crawler::{crawl_with_cancel, Config, Summary};
 use mydownloader::events::{Reporter, Update};
 use mydownloader::filters::Filters;
@@ -184,6 +185,106 @@ async fn a_wrong_sha256_deletes_the_file_and_counts_as_failed() {
     assert!(manifest_of(dir.path()).is_empty());
 }
 
+fn sums_for(entries: &[(&str, &[u8])]) -> Checksums {
+    let text: String = entries
+        .iter()
+        .map(|(name, body)| format!("{}  {name}\n", sha256_hex(body)))
+        .collect();
+    Checksums::parse(&text).unwrap()
+}
+
+#[tokio::test]
+async fn files_named_in_a_checksums_list_are_checked_at_any_depth() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    // file.bin is one level down, deeper.bin three; index.html and the others are not listed
+    let sums = sums_for(&[
+        ("file.bin", &make_body(2_000)),
+        ("deeper.bin", &make_body(4_000)),
+    ]);
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 3, |c| {
+        c.checksums = sums.clone();
+    })
+    .await;
+    assert_eq!((s.downloaded, s.failed), (5, 0), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_file_that_does_not_match_the_list_is_deleted_and_the_rest_goes_on() {
+    let server = validated_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sums = sums_for(&[
+        ("file.bin", &make_body(2_000)),
+        ("deeper.bin", b"not what the server has"),
+    ]);
+    let (s, _) = run_with(server.url("/index.html"), dir.path(), 3, |c| {
+        c.checksums = sums.clone();
+    })
+    .await;
+    assert_eq!((s.downloaded, s.failed), (4, 1));
+    assert!(
+        !saved(dir.path(), "deeper.bin"),
+        "a corrupt file must not stay"
+    );
+    assert!(saved(dir.path(), "file.bin"));
+    assert!(saved(dir.path(), "deep.html"));
+    assert!(manifest_of(dir.path())
+        .get(&server.url("/deeper.bin"))
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_checksums_list_and_a_single_sha256_must_both_hold() {
+    let body = make_body(50_000);
+    let server = TestServer::start(vec![], "\"x\"").await;
+    server.add_route("/data.bin", BIN, body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let sums = sums_for(&[("data.bin", &body)]);
+
+    let (s, _) = run_with(server.url("/data.bin"), dir.path(), 0, |c| {
+        c.checksums = sums.clone();
+        c.expect_sha256 = Some(sha256_hex(b"other"));
+    })
+    .await;
+    assert_eq!((s.downloaded, s.failed), (0, 1));
+    assert!(!saved(dir.path(), "data.bin"));
+}
+
+#[tokio::test]
+async fn a_checksums_list_can_be_loaded_from_a_file_or_a_url() {
+    let body = make_body(1_000);
+    let list = format!("# release\n{}  *data.bin\n", sha256_hex(&body));
+    let server = TestServer::start(vec![], "\"x\"").await;
+    server.add_route("/SHA256SUMS", "text/plain", list.clone().into_bytes());
+    server.add_route("/empty.txt", "text/plain", b"# nothing\n".to_vec());
+    let dir = tempfile::tempdir().unwrap();
+    let client = common::client();
+
+    let from_url = mydownloader::checksums::load(server.url("/SHA256SUMS").as_str(), &client)
+        .await
+        .unwrap();
+    assert_eq!(
+        from_url.lookup(&server.url("/pub/data.bin")),
+        Some(sha256_hex(&body).as_str())
+    );
+
+    let path = dir.path().join("SHA256SUMS");
+    std::fs::write(&path, list).unwrap();
+    let from_file = mydownloader::checksums::load(path.to_str().unwrap(), &client)
+        .await
+        .unwrap();
+    assert_eq!(from_file, from_url);
+
+    // the problems are named
+    let err = |r: anyhow::Result<Checksums>| r.unwrap_err().to_string();
+    let missing = mydownloader::checksums::load("/no/such/file", &client).await;
+    assert!(err(missing).contains("cannot read the checksums file"));
+    let gone = mydownloader::checksums::load(server.url("/missing/SUMS").as_str(), &client).await;
+    assert!(err(gone).contains("404"));
+    let empty = mydownloader::checksums::load(server.url("/empty.txt").as_str(), &client).await;
+    assert!(err(empty).contains("no checksums found"));
+}
+
 #[tokio::test]
 async fn verify_reports_changed_and_missing_files() {
     let server = validated_site().await;
@@ -261,6 +362,100 @@ async fn a_sync_run_fetches_only_what_changed() {
     assert_eq!(entry.etag.as_deref(), Some("\"f2\""));
     assert_eq!(entry.sha256, sha256_hex(&new_body));
     assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+const BIG: usize = 3 * 1024 * 1024; // enough for three segments at the default minimum
+
+#[tokio::test]
+async fn sync_with_several_connections_asks_with_one_head_when_nothing_changed() {
+    let body = make_body(BIG);
+    let server = TestServer::start(body.clone(), "\"v1\"").await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url("/big.bin");
+    let (first, _) = run_with(url.clone(), dir.path(), 0, |c| c.connections = 4).await;
+    assert_eq!((first.downloaded, first.failed), (1, 0));
+    let before = server.requests().len();
+
+    let (second, lines) = run_with(url, dir.path(), 0, |c| {
+        c.connections = 4;
+        c.sync = true;
+    })
+    .await;
+    assert_eq!((second.downloaded, second.unchanged), (0, 1), "{lines:?}");
+
+    // a conditional HEAD answered 304; no body was requested at all
+    let asked: Vec<_> = server.requests().split_off(before);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].method, "HEAD");
+    assert_eq!(asked[0].if_none_match.as_deref(), Some("\"v1\""));
+    assert_eq!(
+        std::fs::read(dir.path().join("127.0.0.1").join("big.bin")).unwrap(),
+        body
+    );
+}
+
+#[tokio::test]
+async fn sync_with_several_connections_downloads_a_changed_file_in_segments() {
+    let server = TestServer::start(make_body(BIG), "\"v1\"").await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url("/big.bin");
+    run_with(url.clone(), dir.path(), 0, |c| c.connections = 4).await;
+
+    let newer: Vec<u8> = make_body(BIG).iter().map(|b| b.wrapping_add(1)).collect();
+    server.set_body(newer.clone(), "\"v2\"");
+    let before = server.requests().len();
+    let (second, lines) = run_with(url, dir.path(), 0, |c| {
+        c.connections = 4;
+        c.sync = true;
+    })
+    .await;
+    assert_eq!((second.downloaded, second.unchanged), (1, 0), "{lines:?}");
+    assert_eq!(
+        std::fs::read(dir.path().join("127.0.0.1").join("big.bin")).unwrap(),
+        newer
+    );
+
+    let asked: Vec<_> = server.requests().split_off(before);
+    let segments = asked
+        .iter()
+        .filter(|r| r.method == "GET" && r.range.is_some())
+        .count();
+    // 3 MiB at the default minimum of 1 MiB per segment: three ranged requests
+    assert_eq!(segments, 3, "{asked:?}");
+    assert_eq!(
+        manifest_of(dir.path())
+            .get(&server.url("/big.bin"))
+            .unwrap()
+            .size,
+        BIG as u64
+    );
+}
+
+#[tokio::test]
+async fn sync_with_several_connections_still_works_when_head_is_refused() {
+    let server = TestServer::start(make_body(BIG), "\"v1\"").await;
+    server.set_reject_head(true);
+    let dir = tempfile::tempdir().unwrap();
+    let url = server.url("/big.bin");
+    run_with(url.clone(), dir.path(), 0, |c| c.connections = 4).await;
+    let before = server.requests().len();
+
+    let (second, lines) = run_with(url, dir.path(), 0, |c| {
+        c.connections = 4;
+        c.sync = true;
+    })
+    .await;
+    assert_eq!((second.downloaded, second.unchanged), (0, 1), "{lines:?}");
+    // HEAD refused, so the probe was a ranged GET, and it carried the validator
+    let asked: Vec<_> = server.requests().split_off(before);
+    let probe = asked
+        .iter()
+        .find(|r| r.range.as_deref() == Some("bytes=0-0"));
+    assert_eq!(
+        probe.and_then(|r| r.if_none_match.as_deref()),
+        Some("\"v1\""),
+        "{asked:?}"
+    );
 }
 
 #[tokio::test]
@@ -522,6 +717,168 @@ async fn a_changed_page_is_rewritten_again_after_a_sync() {
         "{page}"
     );
     assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+const CSS: &str = "text/css";
+
+/// A page that uses a style sheet, which in turn uses an image, a font and another sheet.
+async fn styled_site() -> TestServer {
+    let server = TestServer::start(make_body(10), "\"main\"").await;
+    server.add_route(
+        "/index.html",
+        HTML,
+        br#"<html><head><link rel="stylesheet" href="css/site.css">
+            <style>.hero { background: url(img/hero.png) }</style></head>
+            <body><img src="img/a.png" srcset="img/a.png 1x, img/a2.png 2x">
+            <a href="/missing/gone.html">gone</a></body></html>"#
+            .to_vec(),
+    );
+    server.add_route(
+        "/css/site.css",
+        CSS,
+        b"@import 'theme.css';\nbody { background: url(../img/bg.png) }\n\
+          @font-face { src: url(fonts/f.woff2) }"
+            .to_vec(),
+    );
+    server.add_route("/css/theme.css", CSS, b"a { color: red }".to_vec());
+    for path in [
+        "/img/hero.png",
+        "/img/a.png",
+        "/img/a2.png",
+        "/img/bg.png",
+        "/css/fonts/f.woff2",
+    ] {
+        server.add_route(path, BIN, make_body(500));
+    }
+    server
+}
+
+#[tokio::test]
+async fn style_sheets_are_followed_and_their_urls_are_downloaded() {
+    let server = styled_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 2, |c| {
+        c.filters = Filters::new(&[], &["gone".to_string()], None).unwrap();
+    })
+    .await;
+    assert_eq!(s.failed, 0, "{lines:?}");
+    for file in [
+        "index.html",
+        "css/site.css",
+        "css/theme.css", // an @import inside a style sheet, two levels down
+        "img/hero.png",  // url() in a <style> block
+        "img/a.png",
+        "img/a2.png", // srcset
+        "img/bg.png",
+        "css/fonts/f.woff2",
+    ] {
+        assert!(saved(dir.path(), file), "{file} was not downloaded");
+    }
+}
+
+#[tokio::test]
+async fn style_sheets_and_their_neighbours_are_rewritten_for_offline_use() {
+    let server = styled_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 2, |c| {
+        c.rewrite_links = true;
+        c.filters = Filters::new(&[], &["gone".to_string()], None).unwrap();
+    })
+    .await;
+    assert_eq!(s.failed, 0, "{lines:?}");
+
+    let page = read(dir.path(), "index.html");
+    assert!(page.contains(r#"href="css/site.css""#), "{page}");
+    assert!(page.contains("url(img/hero.png)"), "{page}");
+    assert!(
+        page.contains(r#"srcset="img/a.png 1x, img/a2.png 2x""#),
+        "{page}"
+    );
+    // the excluded link still points at the server
+    assert!(page.contains("/missing/gone.html"));
+
+    let css = read(dir.path(), "css/site.css");
+    assert!(css.contains("@import 'theme.css'"), "{css}");
+    assert!(css.contains("url(../img/bg.png)"), "{css}");
+    assert!(css.contains("url(fonts/f.woff2)"), "{css}");
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn two_different_urls_with_the_same_file_name_both_get_saved() {
+    let server = TestServer::start(make_body(10), "\"main\"").await;
+    // `~` and `$` are replaced by `_` in file names, so all three would be `a_b.txt`
+    server.add_route(
+        "/index.html",
+        HTML,
+        br#"<a href="a_b.txt">1</a> <a href="a~b.txt">2</a> <a href="a$b.txt">3</a>
+            <a href="/">root</a> <a href="/index.html">same as root</a> <a href="/index.html#x">x</a>"#
+            .to_vec(),
+    );
+    server.add_route("/a_b.txt", BIN, b"first".to_vec());
+    server.add_route("/a~b.txt", BIN, b"second".to_vec());
+    server.add_route("/a$b.txt", BIN, b"third".to_vec());
+    let dir = tempfile::tempdir().unwrap();
+
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+    // the page and the three files; `/`, `/index.html` and `/index.html#x` are one and the same
+    assert_eq!((s.downloaded, s.failed), (4, 0), "{lines:?}");
+
+    // the first one found keeps the plain name, the others get a tag, and nothing is lost
+    let host = dir.path().join("127.0.0.1");
+    let mut contents: Vec<String> = std::fs::read_dir(&host)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("a_b"))
+        .map(|n| std::fs::read_to_string(host.join(n)).unwrap())
+        .collect();
+    contents.sort();
+    assert_eq!(contents, ["first", "second", "third"]);
+    assert!(std::fs::read_to_string(host.join("a_b.txt")).is_ok());
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("notice")).count(),
+        2,
+        "{lines:?}"
+    );
+    // each URL is recorded with the file it really went to, and the copy verifies
+    let manifest = manifest_of(dir.path());
+    let second = manifest.get(&server.url("/a~b.txt")).unwrap();
+    assert_ne!(second.path, "127.0.0.1/a_b.txt");
+    assert!(manifest::verify(dir.path()).unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn a_renamed_file_keeps_its_name_when_the_crawl_is_synced() {
+    let server = TestServer::start(make_body(10), "\"main\"").await;
+    server.add_route_with_validators(
+        "/index.html",
+        HTML,
+        br#"<a href="a_b.txt">1</a> <a href="a~b.txt">2</a>"#.to_vec(),
+        Some("\"i\""),
+        None,
+    );
+    server.add_route_with_validators("/a_b.txt", BIN, b"first".to_vec(), Some("\"1\""), None);
+    server.add_route_with_validators("/a~b.txt", BIN, b"second".to_vec(), Some("\"2\""), None);
+    let dir = tempfile::tempdir().unwrap();
+    run_with(server.url("/index.html"), dir.path(), 1, |_| {}).await;
+    let before = manifest_of(dir.path())
+        .get(&server.url("/a~b.txt"))
+        .unwrap()
+        .path
+        .clone();
+
+    let (s, lines) = run_with(server.url("/index.html"), dir.path(), 1, |c| c.sync = true).await;
+    assert_eq!(
+        (s.downloaded, s.unchanged, s.failed),
+        (0, 3, 0),
+        "{lines:?}"
+    );
+    let after = manifest_of(dir.path())
+        .get(&server.url("/a~b.txt"))
+        .unwrap()
+        .path
+        .clone();
+    assert_eq!(before, after);
 }
 
 #[tokio::test]

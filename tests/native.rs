@@ -639,8 +639,8 @@ fn engines() -> [AnyClient; 2] {
     let ua = "parity-tests";
     let t = Duration::from_secs(15);
     [
-        AnyClient::new(Engine::Reqwest, ua, t).unwrap(),
-        AnyClient::new(Engine::Native, ua, t).unwrap(),
+        AnyClient::with_proxy_var(Engine::Reqwest, ua, t, None).unwrap(),
+        AnyClient::with_proxy_var(Engine::Native, ua, t, None).unwrap(),
     ]
 }
 
@@ -794,7 +794,56 @@ mod fallback {
     }
 
     fn native_client() -> AnyClient {
-        AnyClient::new(Engine::Native, "fallback-tests", Duration::from_secs(15)).unwrap()
+        AnyClient::with_proxy_var(
+            Engine::Native,
+            "fallback-tests",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn with_a_proxy_configured_reqwest_serves_everything_and_the_user_is_told() {
+        let body = make_body(5_000);
+        let server = TestServer::start(vec![], "\"x\"").await;
+        // the built-in client would refuse this one, so reaching it proves reqwest was used
+        server.add_raw("/huge.bin", response_with_huge_header(&body));
+        let client = AnyClient::with_proxy_var(
+            Engine::Native,
+            "proxy-tests",
+            Duration::from_secs(15),
+            Some("HTTPS_PROXY".to_string()),
+        )
+        .unwrap();
+        assert_eq!(client.engine(), Engine::Native);
+        let note = client.proxy_notice().expect("a notice about the proxy");
+        assert!(
+            note.contains("HTTPS_PROXY") && note.contains("reqwest"),
+            "{note}"
+        );
+
+        let notices = Notices::default();
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = fetch_with(
+            &client,
+            &server.url("/huge.bin"),
+            dir.path(),
+            &notices,
+            &FetchOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(fetched.path).unwrap(), body);
+        // nothing "failed over": it was never the native client's job
+        assert!(notices.0.lock().unwrap().is_empty());
+        assert!(client.fallback_sites().is_empty());
+
+        // without a proxy there is no such notice
+        let plain =
+            AnyClient::with_proxy_var(Engine::Native, "proxy-tests", Duration::from_secs(15), None)
+                .unwrap();
+        assert_eq!(plain.proxy_notice(), None);
     }
 
     /// A header line longer than the 16 KiB the built-in client accepts (think of a huge

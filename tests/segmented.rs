@@ -23,6 +23,7 @@ fn quick_retries() -> RetryPolicy {
         max_attempts: 3,
         base_delay: Duration::from_millis(10),
         max_delay: Duration::from_secs(1),
+        jitter: 0.0,
     }
 }
 
@@ -96,6 +97,43 @@ async fn a_big_file_is_fetched_in_parallel_segments() {
     );
     // the validator travels with every segment request
     assert!(gets.iter().all(|r| r.if_range.as_deref() == Some("\"v1\"")));
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_head_is_probed_with_a_one_byte_range() {
+    let body = make_body(BODY_LEN);
+    let server = TestServer::start(body.clone(), "\"v1\"").await;
+    server.set_reject_head(true);
+    let dir = tempfile::tempdir().unwrap();
+
+    let fetched = fetch_file(&server, dir.path(), &four_connections())
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&fetched.path).unwrap(), body);
+    assert_eq!(files_in(dir.path()), ["data.bin"]);
+    // HEAD was tried once and refused, then bytes=0-0 gave the size
+    assert_eq!(requests_with(&server, "HEAD").len(), 1);
+    let gets = requests_with(&server, "GET");
+    let ranges: Vec<String> = gets.iter().map(|r| r.range.clone().unwrap()).collect();
+    assert_eq!(ranges[0], "bytes=0-0");
+    assert_eq!(ranges.len(), 5, "{ranges:?}"); // the probe and four segments
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_head_and_ranges_gets_one_connection() {
+    let body = make_body(BODY_LEN);
+    let server = TestServer::start(body.clone(), "\"v1\"").await;
+    server.set_reject_head(true);
+    server.set_support_range(false);
+    let dir = tempfile::tempdir().unwrap();
+
+    let fetched = fetch_file(&server, dir.path(), &four_connections())
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&fetched.path).unwrap(), body);
+    assert_eq!(files_in(dir.path()), ["data.bin"]);
 }
 
 #[tokio::test]

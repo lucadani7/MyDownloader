@@ -18,6 +18,11 @@ pub struct RetryPolicy {
     pub base_delay: Duration,
     /// Upper limit for any single pause, including a pause the server asked for.
     pub max_delay: Duration,
+    /// Random spread of the pauses we choose ourselves, as a fraction: with `0.2` a pause of
+    /// one second becomes anything from 0.8 to 1.2 seconds. Without it, downloads that failed
+    /// together (a server that went down) all come back together. A pause the server asked for
+    /// with `Retry-After` is never changed. `0.0` turns the spread off.
+    pub jitter: f64,
 }
 
 impl Default for RetryPolicy {
@@ -27,6 +32,7 @@ impl Default for RetryPolicy {
             max_attempts: 4,
             base_delay: Duration::from_millis(500),
             max_delay: Duration::from_secs(30),
+            jitter: 0.2,
         }
     }
 }
@@ -47,6 +53,43 @@ impl RetryPolicy {
             .unwrap_or(u32::MAX);
         self.base_delay.saturating_mul(factor).min(self.max_delay)
     }
+
+    /// [`backoff`](Self::backoff) spread out by `jitter`. `unit` is a number in `0..1`
+    /// (`0.5` leaves the pause as it is); use [`random_unit`] for a random one.
+    /// The result still never exceeds `max_delay`.
+    pub fn backoff_with_jitter(&self, retry: u32, unit: f64) -> Duration {
+        let spread = self.jitter.clamp(0.0, 1.0);
+        let factor = 1.0 - spread + 2.0 * spread * unit.clamp(0.0, 1.0);
+        self.backoff(retry).mul_f64(factor).min(self.max_delay)
+    }
+}
+
+/// A different number in `0..1` on every call. Fast and good enough for spreading out
+/// retries; not for anything that needs real randomness.
+pub fn random_unit() -> f64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let step = |mut x: u64| {
+        if x == 0 {
+            // first use: start from the clock (the `| 1` keeps it away from 0)
+            x = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15)
+                | 1;
+        }
+        // xorshift64
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut next = 1;
+    let _ = STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+        next = step(x);
+        Some(next)
+    });
+    (next >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// Statuses that usually go away by themselves: timeouts, "too many requests",
@@ -235,12 +278,56 @@ mod tests {
             max_attempts: 10,
             base_delay: Duration::from_millis(100),
             max_delay: Duration::from_millis(700),
+            jitter: 0.0,
         };
         assert_eq!(policy.backoff(1), Duration::from_millis(100));
         assert_eq!(policy.backoff(2), Duration::from_millis(200));
         assert_eq!(policy.backoff(3), Duration::from_millis(400));
         assert_eq!(policy.backoff(4), Duration::from_millis(700)); // 800 capped
         assert_eq!(policy.backoff(99), Duration::from_millis(700)); // no overflow
+    }
+
+    #[test]
+    fn jitter_spreads_the_pause_around_the_plain_backoff() {
+        let policy = RetryPolicy {
+            max_attempts: 10,
+            base_delay: Duration::from_millis(1000),
+            max_delay: Duration::from_secs(60),
+            jitter: 0.2,
+        };
+        let ms = |unit| policy.backoff_with_jitter(1, unit).as_millis();
+        assert_eq!(ms(0.0), 800);
+        assert_eq!(ms(0.5), 1000); // the middle leaves it alone
+        assert_eq!(ms(0.999999), 1199);
+        // it scales with the backoff
+        assert_eq!(policy.backoff_with_jitter(3, 0.0).as_millis(), 3200);
+        // never above max_delay, even at the top of the spread
+        let capped = RetryPolicy {
+            max_delay: Duration::from_millis(1100),
+            ..policy.clone()
+        };
+        assert!(capped.backoff_with_jitter(1, 1.0) <= Duration::from_millis(1100));
+        // jitter 0 is the plain backoff, and nonsense values are clamped
+        let off = RetryPolicy {
+            jitter: 0.0,
+            ..policy.clone()
+        };
+        assert_eq!(off.backoff_with_jitter(2, 0.0), off.backoff(2));
+        let wild = RetryPolicy {
+            jitter: 7.0,
+            ..policy
+        };
+        assert_eq!(wild.backoff_with_jitter(1, 0.0), Duration::ZERO);
+    }
+
+    #[test]
+    fn random_unit_stays_in_range_and_varies() {
+        let values: Vec<f64> = (0..1000).map(|_| random_unit()).collect();
+        assert!(values.iter().all(|v| (0.0..1.0).contains(v)));
+        let distinct: std::collections::HashSet<u64> = values.iter().map(|v| v.to_bits()).collect();
+        assert!(distinct.len() > 990, "{}", distinct.len());
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        assert!((0.4..0.6).contains(&mean), "{mean}");
     }
 
     #[test]

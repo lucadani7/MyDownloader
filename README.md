@@ -44,6 +44,7 @@ cargo run --release -- <URL> [options]
 | `--limit-rate <SIZE>` | none | Cap the total download speed per second, e.g. `500K`, `2M` |
 | `--sync` | off | Update an earlier download: ask the server about each file, fetch only what changed |
 | `--sha256 <HEX>` | none | The SHA-256 the file at the URL must have; a file that does not match is deleted |
+| `--checksums <FILE_OR_URL>` | none | A `SHA256SUMS` list: every downloaded file named in it is checked, and deleted if it does not match |
 | `--rewrite-links` | off | When done, point the links in the saved pages at the saved files (offline browsing) |
 | `--verify` | off | Check the saved files in `-o` against their recorded SHA-256, then exit (no URL needed) |
 | `--engine <NAME>` | `reqwest` | HTTP client: `reqwest` (library) or `native` (our own HTTP/1.1 client) |
@@ -65,15 +66,21 @@ success, `1` if some downloads failed, and `130` if the run was interrupted.
 
 The start URL is level 0. With `-d 1` the files it links to are downloaded as well; with `-d 2`
 the links found inside the HTML pages from level 1 are followed too, and so on. Links are
-extracted from `a`, `area`, `link`, `img`, `script`, `source`, `video`, `audio`, `iframe` and
-`embed` elements. By default pages are only *expanded* (searched for further links) on the
+taken from `href` and `src` attributes (`a`, `area`, `link`, `img`, `script`, `source`, `video`,
+`audio`, `iframe`, `embed`, `track`), from `poster` and `srcset`, from `<meta http-equiv="refresh">`,
+and from `url(...)` and `@import` in `<style>` blocks, `style` attributes and style sheets (a `.css`
+file is followed like a page, so its images and fonts are downloaded too). A `<base href>` changes
+what relative links mean, and is honored. By default pages are only *expanded* (searched for further links) on the
 start host; files they link to are downloaded wherever they live. `--any-host` lifts that limit.
 
 ### Where files go
 
 Files are saved as `<out>/<host>/<path of the URL>`. A URL ending in `/` is saved as
 `index.html`. When a URL has a query string, a short hash of it is added to the file name
-(`page.html?id=2` becomes `page-1a2b3c4d.html`), so different queries do not overwrite each other.
+(`page.html?id=2` becomes `page-1a2b3c4d.html`), so different queries do not overwrite each other. If two different URLs would end up with the same
+file name (`/a~b.txt` and `/a_b.txt`, because unusual characters become `_`), the first keeps the
+plain name, the other gets a short tag from its URL (`a_b-1f2e3d4c.txt`), and a note says so. `/` and
+`/index.html` are the same file and are downloaded once.
 
 ## Desktop app
 
@@ -96,7 +103,9 @@ size and whether the server accepts byte ranges; the file is then cut into equal
 segment is requested with its own `Range: bytes=START-END` and written at its place in `<name>.part`.
 It is used only when it can work, and otherwise the file is fetched over one connection as usual:
 
-- the server must send `Accept-Ranges: bytes` and a `Content-Length`;
+- the server must send `Accept-Ranges: bytes` and a `Content-Length`. If it refuses `HEAD` (405, 501...),
+  a `GET` with `Range: bytes=0-0` asks the same question: a `206` with `Content-Range: bytes 0-0/TOTAL`
+  gives the size and shows that ranges work;
 - the file must be at least two segments long (a segment is at least 1 MiB);
 - if a server answers a range request with the whole file, the download starts over the plain way.
 
@@ -112,8 +121,9 @@ the default stays at one.
 ### Being polite to servers
 
 - **Retries.** A request that fails with `408`, `425`, `429`, `500`, `502`, `503`, `504` or a dropped
-  connection is repeated after 0.5 s, 1 s, 2 s... (up to `--retries` times, at most 30 s apart).
-  If the server sends `Retry-After`, that pause is used instead (also capped at 30 s). A retry after a
+  connection is repeated after about 0.5 s, 1 s, 2 s... (up to `--retries` times, at most 30 s apart).
+  Each pause is spread randomly by ±20%, so downloads that failed together do not come back together.
+  If the server sends `Retry-After`, that pause is used instead, exactly (also capped at 30 s). A retry after a
   dropped connection continues from the bytes already received. `404`, `403` and the like are final.
 - **`robots.txt`.** Read once per site and honored: the group for `MyDownloader` wins over `*`,
   the longest matching rule decides, `*` and `$` work in patterns, and `Crawl-delay` is respected
@@ -140,25 +150,36 @@ found in it.
 ```
 mydownloader --verify -o downloads                 # re-hash everything, list CHANGED / MISSING files
 mydownloader -d 0 --sha256 <64 hex digits> https://example.com/file.iso
+mydownloader --checksums https://example.com/SHA256SUMS -d 1 https://example.com/downloads/
 mydownloader --sync -d 2 -o downloads https://example.com/
 mydownloader --rewrite-links -d 2 https://example.com/
 ```
 
 - `--verify` exits with 1 if any file changed or is gone.
-- `--sha256` is checked after the download; on a mismatch the file is deleted and the run fails.
+- `--sha256` is checked after the download; on a mismatch the file is deleted and the run fails. It
+  applies to the first URL only, so it is meant for single files (`-d 0`).
+- `--checksums` takes a list in the format of the `sha256sum` tool (`HASH  name`, `HASH *name`, or
+  `SHA256 (name) = HASH`; `#` starts a comment), from a file or an `http(s)` URL. A downloaded file
+  is matched by the end of its URL path (`ubuntu.iso` fits `/pub/ubuntu.iso`, `tool/app.tar.gz` only
+  a path ending in those two parts; the longest entry wins) and checked at any depth. Files with no
+  entry are not checked, a mismatch deletes the file, and a malformed line is an error.
 - `--sync` repeats the crawl, but for every file we already have it sends `If-None-Match` and
   `If-Modified-Since`. A `304 Not Modified` costs a few hundred bytes instead of the whole file, and
   the links of a page that did not change are still followed (they are kept in the manifest). Files
   that changed are downloaded again; files from servers that send neither validator are downloaded
   again too, and counted as unchanged if the bytes turn out identical. Files that disappeared from
-  the server are left on disk.
+  the server are left on disk. With `-c` above 1 the question is one conditional `HEAD` (or a one-byte
+  ranged `GET`): on `304` nothing else is sent, and a changed file is downloaded in segments.
 - `--rewrite-links` runs after a completed crawl. A link that points to a downloaded file becomes
-  a relative path (`../img/a.png`); everything else stays as it was. Only `href`, `src` and `poster`
-  are rewritten, not `srcset`, `<base>` or CSS `url(...)`, and pages that are not UTF-8 are left alone.
-  The manifest remembers the hash of the rewritten page, so `--verify` still passes.
+  a relative path (`../img/a.png`); everything else stays as it was. It rewrites `href`, `src`,
+  `poster`, `srcset`, the target of a refresh `<meta>`, and `url(...)` / `@import` in `<style>` blocks,
+  `style` attributes and downloaded `.css` files. A page with a `<base href>` loses that tag, and its
+  links that are not local files are written out in full, so they still point where they did. Pages
+  that are not UTF-8 are left alone. The manifest remembers the hash of the rewritten file, so
+  `--verify` still passes.
 
 In the desktop app these are under *Speed, politeness and filters*: "Update an earlier download",
-"Make links work offline when done", the expected SHA-256 box, and the **Check saved files** button.
+"Make links work offline when done", the expected SHA-256 box, the checksums list (a file or URL), and the **Check saved files** button.
 
 ## Two HTTP clients
 
@@ -179,7 +200,9 @@ mydownloader --engine native https://example.com/file.bin
 If a server answers in a way the native client rejects (a header line over 16 KiB, a chunk size
 written oddly, a TLS failure), the request is repeated with `reqwest`, that site is served by
 `reqwest` from then on, and the user sees a note (`note: ...` on the command line, `Note: ...` in the
-GUI log). Network failures and timeouts do not trigger this.
+GUI log). Network failures and timeouts do not trigger this. The same happens, for every request, when
+a proxy is configured (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`): the native client cannot talk to a
+proxy, so `reqwest` does the work and a note says so at the start.
 
 In the desktop app it is the checkbox "Use the built-in HTTP client" under *Speed, politeness and filters*.
 
@@ -225,7 +248,8 @@ self-signed certificate at run time.
 ```
 src/download.rs   streaming download with resume
 src/crawler.rs    breadth-first, depth-limited crawler
-src/extract.rs    link extraction from HTML
+src/extract.rs    link extraction from HTML and CSS
+src/checksums.rs  SHA256SUMS lists: parsing, matching by name, loading
 src/segmented.rs  parallel segments with per-segment resume
 src/http.rs       one HTTP client type over two engines
 src/native.rs     HTTP/1.1 client written from scratch (TCP, TLS, chunked, redirects, keep-alive)
@@ -234,7 +258,7 @@ src/robots.rs     robots.txt parsing and cache
 src/filters.rs    include/exclude patterns and size limit
 src/journal.rs    crawl journal
 src/manifest.rs   what was saved: SHA-256, validators, links; verify
-src/rewrite.rs    links in saved pages -> relative paths
+src/rewrite.rs    links in saved pages and style sheets -> relative paths
 src/events.rs     progress events (Reporter trait)
 src/main.rs       command-line front end
 gui/main.rs       egui desktop app
@@ -245,14 +269,15 @@ and the desktop app are thin front ends on top of it.
 
 ## Limitations
 
-- Retries use plain exponential backoff, without random jitter.
-- A segmented download needs a server that answers `HEAD`; for the others the file is fetched over one connection.
-- The speed limit counts the bytes of the downloaded files; HTTP headers and `HEAD` or `robots.txt` requests are not counted.
-- Links created by JavaScript are not seen, and links inside the downloaded pages are not rewritten for offline browsing.
-- Two URLs that map to the same local file are downloaded once.
-- `--sync` downloads a changed file over a single connection, even with `-c` above 1.
-- `--sha256` applies to the first URL only, so it is meant for single files (`-d 0`).
-- The `native` engine speaks HTTP/1.1 only and ignores `HTTPS_PROXY`; behind a proxy use the default engine (a connection that fails because of the proxy is a network failure, so it does not fall back).
+- Segmentation needs a server that answers `HEAD` or a one-byte ranged `GET` with `Accept-Ranges` or
+  `Content-Range`, and a file of at least two segments; otherwise the file comes over one connection.
+- The speed limit counts the bytes of the downloaded files; HTTP headers and `HEAD` or `robots.txt`
+  requests are not counted.
+- Links created by JavaScript are not seen (that would take a real browser).
+- Files that differ only in unusual characters of their names are told apart by a tag, so their names
+  are less readable; `/` and `/index.html` are one file.
+- The `native` engine speaks HTTP/1.1 only; with a proxy configured it leaves everything to `reqwest`.
+  A connection that fails because of the proxy is a network failure, so it does not fall back.
 
 ## License
 

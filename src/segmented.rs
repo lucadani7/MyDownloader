@@ -14,7 +14,7 @@
 //! answers a range with the whole file), [`try_fetch`] returns `None` and the caller
 //! downloads the file over one connection as usual.
 
-use crate::download::{header_text, FetchOptions, Fetched, Refused};
+use crate::download::{header_text, FetchOptions, Fetched, Refused, Validators};
 use crate::events::{Reporter, Update};
 use crate::http::Client;
 use crate::polite::{describe, is_retryable_status, retry_after, Transient};
@@ -119,12 +119,98 @@ fn range_validator(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Asks the server about the file without downloading it. `None` if segmenting is not possible.
-async fn probe(client: &Client, url: &Url, opts: &FetchOptions) -> Option<Probe> {
+///
+/// With `conditional` (the validators of a copy we already have) the question is also "has it
+/// changed?": the server may answer `304`, and then there is nothing to download.
+async fn probe(
+    client: &Client,
+    url: &Url,
+    opts: &FetchOptions,
+    conditional: Option<&Validators>,
+) -> Option<Probed> {
     opts.pacer.wait(url.host_str().unwrap_or_default()).await;
-    let resp = client.head(url.clone()).send().await.ok()?;
-    if !resp.status().is_success() {
+    let head = with_validators(client.head(url.clone()), conditional);
+    match head.send().await {
+        Ok(resp) if resp.status() == StatusCode::NOT_MODIFIED => Some(Probed::NotModified(
+            resp.url().clone(),
+            resp.headers().clone(),
+        )),
+        Ok(resp) if resp.status().is_success() => probe_from_head(&resp).map(Probed::Ready),
+        // Some servers refuse HEAD (405, 501, 403, ...) or even drop the connection;
+        // a one-byte ranged GET asks the same question
+        _ => {
+            opts.pacer.wait(url.host_str().unwrap_or_default()).await;
+            probe_with_range(client, url, conditional).await
+        }
+    }
+}
+
+/// What a probe found out.
+enum Probed {
+    /// The file can be fetched in segments.
+    Ready(Probe),
+    /// The copy we have is current (final URL and headers of the `304`).
+    NotModified(Url, HeaderMap),
+}
+
+/// Adds `If-None-Match` / `If-Modified-Since` for a copy we already have.
+fn with_validators(
+    mut req: crate::http::RequestBuilder,
+    conditional: Option<&Validators>,
+) -> crate::http::RequestBuilder {
+    if let Some(v) = conditional {
+        if let Some(etag) = &v.etag {
+            req = req.header(header::IF_NONE_MATCH, etag);
+        }
+        if let Some(date) = &v.last_modified {
+            req = req.header(header::IF_MODIFIED_SINCE, date);
+        }
+    }
+    req
+}
+
+/// The fallback probe: `GET` with `Range: bytes=0-0`. A server that supports ranges answers
+/// `206` with `Content-Range: bytes 0-0/TOTAL`, which gives the size. The one byte of body is
+/// left unread and the connection is dropped.
+async fn probe_with_range(
+    client: &Client,
+    url: &Url,
+    conditional: Option<&Validators>,
+) -> Option<Probed> {
+    let req = client.get(url.clone()).header(header::RANGE, "bytes=0-0");
+    let resp = with_validators(req, conditional).send().await.ok()?;
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        return Some(Probed::NotModified(
+            resp.url().clone(),
+            resp.headers().clone(),
+        ));
+    }
+    if resp.status() != StatusCode::PARTIAL_CONTENT {
         return None;
     }
+    let headers = resp.headers();
+    let size = total_from_content_range(headers.get(header::CONTENT_RANGE)?.to_str().ok()?)?;
+    Some(Probed::Ready(Probe {
+        size,
+        validator: range_validator(headers),
+        final_url: resp.url().clone(),
+        content_type: header_text(headers, header::CONTENT_TYPE),
+        etag: header_text(headers, header::ETAG),
+        last_modified: header_text(headers, header::LAST_MODIFIED),
+    }))
+}
+
+/// The total size in `bytes 0-0/1234`. `None` for `bytes 0-0/*` (size unknown) or nonsense.
+fn total_from_content_range(value: &str) -> Option<u64> {
+    let (range, total) = value.trim().strip_prefix("bytes")?.trim().split_once('/')?;
+    // the answer must be the byte we asked for
+    if range.trim() != "0-0" {
+        return None;
+    }
+    total.trim().parse().ok()
+}
+
+fn probe_from_head(resp: &crate::http::Response) -> Option<Probe> {
     let headers = resp.headers();
     let accepts_ranges = headers
         .get(header::ACCEPT_RANGES)
@@ -326,9 +412,38 @@ pub(crate) async fn try_fetch(
         }
     }
 
-    let Some(probe) = probe(client, url, opts).await else {
-        clean_up(&part_path, &state_file, &meta_path).await;
-        return Ok(None);
+    // Ask "has it changed?" only about a finished copy, and not while continuing a download
+    let continuing = has_state || fs::try_exists(&part_path).await.unwrap_or(false);
+    let conditional = match &opts.validators {
+        Some(v)
+            if !continuing
+                && (v.etag.is_some() || v.last_modified.is_some())
+                && fs::try_exists(&final_path).await.unwrap_or(false) =>
+        {
+            Some(v)
+        }
+        _ => None,
+    };
+    let probe = match probe(client, url, opts, conditional).await {
+        Some(Probed::Ready(probe)) => probe,
+        Some(Probed::NotModified(final_url, headers)) => {
+            let Some(sent) = conditional else {
+                bail!("server responded with 304 to an unconditional request");
+            };
+            return Ok(Some(Fetched {
+                path: final_path,
+                final_url,
+                content_type: header_text(&headers, header::CONTENT_TYPE),
+                etag: header_text(&headers, header::ETAG).or_else(|| sent.etag.clone()),
+                last_modified: header_text(&headers, header::LAST_MODIFIED)
+                    .or_else(|| sent.last_modified.clone()),
+                not_modified: true,
+            }));
+        }
+        None => {
+            clean_up(&part_path, &state_file, &meta_path).await;
+            return Ok(None);
+        }
     };
     if let Some(limit) = opts.max_size {
         if probe.size > limit {
@@ -463,6 +578,17 @@ mod tests {
             let lengths: Vec<u64> = segments.iter().map(Segment::len).collect();
             assert!(lengths.iter().max().unwrap() - lengths.iter().min().unwrap() <= 1);
         }
+    }
+
+    #[test]
+    fn the_total_size_is_read_from_content_range() {
+        assert_eq!(total_from_content_range("bytes 0-0/1234"), Some(1234));
+        assert_eq!(total_from_content_range(" bytes 0-0 / 99 "), Some(99));
+        assert_eq!(total_from_content_range("bytes 0-0/*"), None); // size unknown
+        assert_eq!(total_from_content_range("bytes 5-9/20"), None); // not the byte we asked for
+        assert_eq!(total_from_content_range("bytes */20"), None);
+        assert_eq!(total_from_content_range("items 0-0/20"), None);
+        assert_eq!(total_from_content_range("nonsense"), None);
     }
 
     #[test]
