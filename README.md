@@ -42,6 +42,7 @@ cargo run --release -- <URL> [options]
 | `--max-size <SIZE>` | none | Skip files larger than this, e.g. `500K`, `20M`, `1G` |
 | `-c, --connections <N>` | `1` | Fetch big files over N connections at once |
 | `--limit-rate <SIZE>` | none | Cap the total download speed per second, e.g. `500K`, `2M` |
+| `--engine <NAME>` | `reqwest` | HTTP client: `reqwest` (library) or `native` (our own HTTP/1.1 client) |
 
 Examples:
 
@@ -126,6 +127,32 @@ the default stays at one.
 cargo run --release -- https://example.com/docs/ -d 2 --delay-ms 500 --exclude '/old/' --max-size 50M
 ```
 
+## Two HTTP clients
+
+Everything above the network goes through `src/http.rs`, which is one client type with two engines:
+
+- `reqwest` (default): the well-known library.
+- `native`: an HTTP/1.1 client written from scratch in `src/native.rs` on top of `TcpStream` and
+  `tokio-rustls`. It writes the request by hand, parses the status line and headers, and finds the
+  end of the body the way RFC 9112 says (`Content-Length`, `Transfer-Encoding: chunked`, or the
+  connection closing). It follows redirects, keeps connections alive in a small per-host pool,
+  times out stalled reads, and treats a body that ends early as an error, which is what resuming
+  depends on. No HTTP/2, no proxy support, no compression.
+
+```
+mydownloader --engine native https://example.com/file.bin
+```
+
+In the desktop app it is the checkbox "Use the built-in HTTP client" under *Speed, politeness and filters*.
+
+The whole test suite runs against either engine:
+
+```
+cargo test
+MYDOWNLOADER_ENGINE=native cargo test
+cargo test --release --test native -- --ignored --nocapture   # speed comparison on localhost
+```
+
 ## How resuming works
 
 **Single file.** The download is written to `<name>.part`, and the server's `ETag` (or
@@ -151,7 +178,9 @@ cargo clippy --all-targets --features gui
 ```
 
 The integration tests start a small HTTP server written for the purpose (`tests/common/mod.rs`).
-It supports `Range`, `If-Range` and `416`, and can cut a connection in the middle of a body.
+It supports `Range`, `If-Range` and `416`, keep-alive, and raw responses (chunked bodies, redirects,
+broken headers), and can cut a connection in the middle of a body. The TLS tests generate a
+self-signed certificate at run time.
 
 ## Layout
 
@@ -160,6 +189,8 @@ src/download.rs   streaming download with resume
 src/crawler.rs    breadth-first, depth-limited crawler
 src/extract.rs    link extraction from HTML
 src/segmented.rs  parallel segments with per-segment resume
+src/http.rs       one HTTP client type over two engines
+src/native.rs     HTTP/1.1 client written from scratch (TCP, TLS, chunked, redirects, keep-alive)
 src/polite.rs     retry policy, Retry-After, per-host pacing, speed limit
 src/robots.rs     robots.txt parsing and cache
 src/filters.rs    include/exclude patterns and size limit
@@ -179,6 +210,7 @@ and the desktop app are thin front ends on top of it.
 - The speed limit counts the bytes of the downloaded files; HTTP headers and `HEAD` or `robots.txt` requests are not counted.
 - Links created by JavaScript are not seen, and links inside the downloaded pages are not rewritten for offline browsing.
 - Two URLs that map to the same local file are downloaded once.
+- The `native` engine speaks HTTP/1.1 only and ignores `HTTPS_PROXY`; behind a proxy use the default engine.
 
 ## License
 

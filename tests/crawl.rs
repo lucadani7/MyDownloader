@@ -16,7 +16,7 @@ async fn run(server: &TestServer, depth: u32, out: &Path) -> Summary {
         ..Config::default()
     };
     crawl_with_cancel(
-        &reqwest::Client::new(),
+        &common::client(),
         server.url("/index.html"),
         &cfg,
         &NoReporter,
@@ -135,7 +135,7 @@ async fn reports_started_progress_saved_and_failed_updates() {
     let collect = Collect(Default::default());
 
     crawl_with_cancel(
-        &reqwest::Client::new(),
+        &common::client(),
         server.url("/index.html"),
         &cfg,
         &collect,

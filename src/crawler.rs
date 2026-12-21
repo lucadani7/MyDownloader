@@ -25,12 +25,12 @@ use crate::download::{
 use crate::events::{Reporter, Update};
 use crate::extract::extract_links;
 use crate::filters::Filters;
+use crate::http::Client;
 use crate::journal::{self, Event, Journal};
 use crate::polite::{Pacer, RateLimiter, RetryPolicy};
 use crate::robots::RobotsCache;
 use anyhow::Result;
 use futures_util::stream::{self, StreamExt};
-use reqwest::Client;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};

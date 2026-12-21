@@ -10,6 +10,7 @@ use mydownloader::crawler::{crawl_with_cancel, Config, Summary};
 use mydownloader::download::file_name_from_url;
 use mydownloader::events::{Reporter, Update};
 use mydownloader::filters::{parse_size, Filters};
+use mydownloader::http::{Client, Engine};
 use mydownloader::polite::RetryPolicy;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -73,6 +74,8 @@ struct App {
     connections: usize,
     /// Bytes per second, for example `2M`; empty means no limit.
     limit_rate: String,
+    /// Use our own HTTP/1.1 client instead of reqwest.
+    native_engine: bool,
     // run state
     state: RunState,
     tx: Sender<Msg>,
@@ -117,6 +120,7 @@ struct Settings {
     max_size: String,
     connections: usize,
     limit_rate: String,
+    native_engine: bool,
 }
 
 impl Default for Settings {
@@ -135,6 +139,7 @@ impl Default for Settings {
             max_size: String::new(),
             connections: 1,
             limit_rate: String::new(),
+            native_engine: false,
         }
     }
 }
@@ -209,14 +214,16 @@ fn human(bytes: u64) -> String {
 async fn run_crawl(
     url: Url,
     cfg: Config,
+    engine: Engine,
     reporter: ChannelReporter,
     stop: Arc<Notify>,
 ) -> Result<Summary, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("MyDownloader/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = Client::new(
+        engine,
+        concat!("MyDownloader/", env!("CARGO_PKG_VERSION")),
+        Duration::from_secs(15),
+    )
+    .map_err(|e| e.to_string())?;
     let cancel = async move { stop.notified().await };
     crawl_with_cancel(&client, url, &cfg, &reporter, cancel)
         .await
@@ -242,6 +249,7 @@ impl App {
             max_size: settings.max_size.clone(),
             connections: settings.connections,
             limit_rate: settings.limit_rate.clone(),
+            native_engine: settings.native_engine,
             state: RunState::Idle,
             tx,
             rx,
@@ -271,6 +279,7 @@ impl App {
             max_size: self.max_size.clone(),
             connections: self.connections,
             limit_rate: self.limit_rate.clone(),
+            native_engine: self.native_engine,
         }
     }
 
@@ -349,6 +358,11 @@ impl App {
         self.stop = Some(stop.clone());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let engine = if self.native_engine {
+            Engine::Native
+        } else {
+            Engine::Reqwest
+        };
 
         std::thread::spawn(move || {
             let reporter = ChannelReporter {
@@ -356,7 +370,7 @@ impl App {
                 ctx: ctx.clone(),
             };
             let result = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt.block_on(run_crawl(url, cfg, reporter, stop)),
+                Ok(rt) => rt.block_on(run_crawl(url, cfg, engine, reporter, stop)),
                 Err(e) => Err(format!("could not start the async runtime: {e}")),
             };
             let _ = tx.send(Msg::Finished(result));
@@ -496,6 +510,11 @@ impl App {
                             .desired_width(70.0),
                     );
                 });
+                ui.checkbox(&mut self.native_engine, "Use the built-in HTTP client")
+                    .on_hover_text(
+                        "Our own HTTP/1.1 implementation instead of the reqwest library. \
+                         No HTTP/2 and no proxy support.",
+                    );
                 ui.horizontal(|ui| {
                     ui.label("Retries");
                     ui.add(egui::DragValue::new(&mut self.retries).range(0..=10));

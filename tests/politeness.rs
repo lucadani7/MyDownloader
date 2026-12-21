@@ -23,14 +23,7 @@ async fn fetch_file(
     dir: &Path,
     opts: &FetchOptions,
 ) -> anyhow::Result<Fetched> {
-    fetch_with(
-        &reqwest::Client::new(),
-        &server.url(path),
-        dir,
-        &NoReporter,
-        opts,
-    )
-    .await
+    fetch_with(&common::client(), &server.url(path), dir, &NoReporter, opts).await
 }
 
 fn count(server: &TestServer, path: &str) -> usize {
@@ -211,7 +204,7 @@ async fn run(
     };
     tweak(&mut cfg);
     crawl_with_cancel(
-        &reqwest::Client::new(),
+        &common::client(),
         server.url("/index.html"),
         &cfg,
         &NoReporter,

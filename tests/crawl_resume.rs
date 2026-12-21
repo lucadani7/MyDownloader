@@ -23,7 +23,7 @@ async fn run_with<F: Future<Output = ()>>(
         ..Config::default()
     };
     crawl_with_cancel(
-        &reqwest::Client::new(),
+        &common::client(),
         server.url("/index.html"),
         &cfg,
         &NoReporter,

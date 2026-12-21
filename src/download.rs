@@ -12,6 +12,7 @@
 //! honoring `Retry-After`; a retry after a dropped connection resumes from the bytes received.
 
 use crate::events::{NoReporter, Reporter, Update};
+use crate::http::Client;
 use crate::polite::{
     describe, is_retryable_status, retry_after, Pacer, RateLimiter, RetryPolicy, Transient,
 };
@@ -19,7 +20,7 @@ use crate::segmented;
 use anyhow::{bail, Result};
 use futures_util::StreamExt;
 use reqwest::header::{self, HeaderMap};
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

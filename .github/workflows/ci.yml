@@ -43,3 +43,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-targets
+      - name: Test with the native HTTP client
+        run: cargo test --all-targets
+        env:
+          MYDOWNLOADER_ENGINE: native

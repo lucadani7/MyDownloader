@@ -5,6 +5,7 @@ use mydownloader::crawler::{crawl, Config};
 use mydownloader::download::file_name_from_url;
 use mydownloader::events::{Reporter, Update};
 use mydownloader::filters::{parse_size, Filters};
+use mydownloader::http::{Client, Engine};
 use mydownloader::polite::RetryPolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -71,6 +72,10 @@ struct Args {
     /// Limit the total download speed, in bytes per second, for example 500K or 2M
     #[arg(long, value_parser = parse_size)]
     limit_rate: Option<u64>,
+
+    /// HTTP client to use: `reqwest` (the library) or `native` (our own HTTP/1.1 client)
+    #[arg(long, value_parser = clap::value_parser!(Engine), default_value_t = Engine::Reqwest)]
+    engine: Engine,
 }
 
 /// Shows engine updates as progress bars plus one `saved ...` line per finished file.
@@ -159,10 +164,11 @@ impl Reporter for CliReporter {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("MyDownloader/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
+    let client = Client::new(
+        args.engine,
+        concat!("MyDownloader/", env!("CARGO_PKG_VERSION")),
+        Duration::from_secs(15),
+    )?;
 
     let filters = Filters::new(&args.include, &args.exclude, args.max_size)?;
     let cfg = Config {

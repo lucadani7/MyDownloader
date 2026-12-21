@@ -9,6 +9,10 @@
 //!   - failing the next N requests to a path with a status such as 503 (optionally with
 //!     a `Retry-After` header)
 //!
+//!   - keep-alive (several requests over one connection) and a count of connections accepted
+//!   - raw responses: bytes written exactly as given, for chunked bodies, redirects, odd
+//!     headers, bodies that end with the connection and so on
+//!
 //! Every request is recorded so tests can assert on the headers the client sent.
 #![allow(dead_code)]
 
@@ -45,6 +49,10 @@ struct State {
     /// Extra resources: path -> (content type, body). Always served with a plain 200.
     routes: HashMap<String, (String, Vec<u8>)>,
     failures: HashMap<String, Failure>,
+    /// Path -> bytes written as they are, then the connection is closed.
+    raw: HashMap<String, Vec<u8>>,
+    keep_alive: bool,
+    connections: usize,
 }
 
 pub struct TestServer {
@@ -65,11 +73,18 @@ impl TestServer {
             requests: Vec::new(),
             routes: HashMap::new(),
             failures: HashMap::new(),
+            raw: HashMap::new(),
+            keep_alive: false,
+            connections: 0,
         }));
 
         let shared = state.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                shared.lock().unwrap().connections += 1;
+                // headers and body go out in separate writes: without this, Nagle's algorithm
+                // plus the client's delayed ACK add about 40 ms to every response
+                let _ = stream.set_nodelay(true);
                 let st = shared.clone();
                 tokio::spawn(async move {
                     let _ = handle(stream, st).await;
@@ -123,6 +138,35 @@ impl TestServer {
         let mut st = self.state.lock().unwrap();
         st.body = body;
         st.etag = etag.to_string();
+    }
+
+    /// Answers exactly `path` with these bytes (status line, headers, body: all yours),
+    /// then closes the connection.
+    pub fn add_raw(&self, path: &str, response: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .raw
+            .insert(path.to_string(), response);
+    }
+
+    /// A redirect: `status` is for example `"301 Moved Permanently"`.
+    pub fn add_redirect(&self, path: &str, status: &str, location: &str) {
+        self.add_raw(
+            path,
+            format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                .into_bytes(),
+        );
+    }
+
+    /// Serve several requests per connection (`Connection: keep-alive`).
+    pub fn set_keep_alive(&self, on: bool) {
+        self.state.lock().unwrap().keep_alive = on;
+    }
+
+    /// How many TCP connections have been accepted so far.
+    pub fn connections(&self) -> usize {
+        self.state.lock().unwrap().connections
     }
 
     pub fn set_support_range(&self, on: bool) {
@@ -273,77 +317,115 @@ fn build_response(
 }
 
 async fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
-    // Read the request head (up to the blank line)
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 1024];
     loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 || buf.len() > 16 * 1024 {
-            return Ok(());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-
-    let head = String::from_utf8_lossy(&buf).to_string();
-    let mut lines = head.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").to_string();
-
-    let (mut range, mut if_range) = (None, None);
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "range" => range = Some(v.trim().to_string()),
-                "if-range" => if_range = Some(v.trim().to_string()),
-                _ => {}
+        // Read the request head (up to the blank line); the client sends no body
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 || buf.len() > 16 * 1024 {
+                return Ok(()); // the client closed the connection (or sent garbage)
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
             }
         }
+
+        let head = String::from_utf8_lossy(&buf).to_string();
+        let mut lines = head.split("\r\n");
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+
+        let (mut range, mut if_range) = (None, None);
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "range" => range = Some(v.trim().to_string()),
+                    "if-range" => if_range = Some(v.trim().to_string()),
+                    _ => {}
+                }
+            }
+        }
+
+        // Decide the response while holding the lock, then release it before any await
+        let (plan, raw, keep_alive) = {
+            let mut st = state.lock().unwrap();
+            st.requests.push(RecordedRequest {
+                method: method.clone(),
+                path: path.clone(),
+                range: range.clone(),
+                if_range: if_range.clone(),
+                at: std::time::Instant::now(),
+            });
+            let raw = st.raw.get(&path).cloned();
+            let keep_alive = st.keep_alive;
+            let plan = if raw.is_some() {
+                None
+            } else {
+                Some(build_response(
+                    &mut st,
+                    &path,
+                    range.as_deref(),
+                    if_range.as_deref(),
+                    method == "HEAD",
+                ))
+            };
+            (plan, raw, keep_alive)
+        };
+
+        if let Some(raw) = raw {
+            stream.write_all(&raw).await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+        let plan = plan.expect("a plan when there is no raw response");
+
+        let mut out = format!("HTTP/1.1 {}\r\n", plan.status);
+        for (k, v) in &plan.headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let persistent = keep_alive && plan.cut_after.is_none();
+        out.push_str(&format!(
+            "Content-Length: {}\r\nConnection: {}\r\n\r\n",
+            plan.body.len(),
+            if persistent { "keep-alive" } else { "close" }
+        ));
+        stream.write_all(out.as_bytes()).await?;
+
+        // a HEAD response carries the headers (with the full Content-Length) but no body
+        let to_send = if method == "HEAD" {
+            0
+        } else {
+            plan.cut_after.unwrap_or(plan.body.len())
+        };
+        stream.write_all(&plan.body[..to_send]).await?;
+        stream.flush().await?;
+        if !persistent {
+            // with cut_after this closes early: the client sees a truncated body
+            stream.shutdown().await?;
+            return Ok(());
+        }
     }
+}
 
-    // Decide the response while holding the lock, then release it before any await
-    let plan = {
-        let mut st = state.lock().unwrap();
-        st.requests.push(RecordedRequest {
-            method: method.clone(),
-            path: path.clone(),
-            range: range.clone(),
-            if_range: if_range.clone(),
-            at: std::time::Instant::now(),
-        });
-        build_response(
-            &mut st,
-            &path,
-            range.as_deref(),
-            if_range.as_deref(),
-            method == "HEAD",
-        )
-    };
-
-    let mut out = format!("HTTP/1.1 {}\r\n", plan.status);
-    for (k, v) in &plan.headers {
-        out.push_str(&format!("{k}: {v}\r\n"));
-    }
-    out.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        plan.body.len()
-    ));
-    stream.write_all(out.as_bytes()).await?;
-
-    // a HEAD response carries the headers (with the full Content-Length) but no body
-    let to_send = if method == "HEAD" {
-        0
-    } else {
-        plan.cut_after.unwrap_or(plan.body.len())
-    };
-    stream.write_all(&plan.body[..to_send]).await?;
-    stream.flush().await?;
-    stream.shutdown().await?; // with cut_after this closes early: the client sees a truncated body
-    Ok(())
+/// The HTTP client the tests use. `MYDOWNLOADER_ENGINE=native` runs them with our own
+/// HTTP/1.1 implementation instead of reqwest.
+pub fn client() -> mydownloader::http::Client {
+    use mydownloader::http::{Client, Engine};
+    let engine = std::env::var("MYDOWNLOADER_ENGINE")
+        .ok()
+        .and_then(|v| v.parse::<Engine>().ok())
+        .unwrap_or_default();
+    Client::new(
+        engine,
+        "MyDownloader-tests",
+        std::time::Duration::from_secs(15),
+    )
+    .unwrap()
 }
 
 use std::path::Path;

@@ -16,12 +16,13 @@
 
 use crate::download::{FetchOptions, Fetched, Refused};
 use crate::events::{Reporter, Update};
+use crate::http::Client;
 use crate::polite::{describe, is_retryable_status, retry_after, Transient};
 use anyhow::{bail, Result};
 use futures_util::future::join_all;
 use futures_util::StreamExt;
 use reqwest::header::{self, HeaderMap};
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::SeekFrom;

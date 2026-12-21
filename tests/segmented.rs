@@ -32,7 +32,7 @@ async fn fetch_file(
     opts: &FetchOptions,
 ) -> anyhow::Result<Fetched> {
     fetch_with(
-        &reqwest::Client::new(),
+        &common::client(),
         &server.url("/data.bin"),
         dir,
         &NoReporter,

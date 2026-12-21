@@ -5,8 +5,8 @@
 //! text and a trailing `$` anchors the end. A missing file (4xx) allows everything; a file that
 //! cannot be read (5xx, network error) forbids everything for the duration of the crawl.
 
+use crate::http::Client;
 use crate::polite::Pacer;
-use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

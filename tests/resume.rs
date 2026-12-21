@@ -4,8 +4,8 @@ use common::{make_body, TestServer};
 use mydownloader::download::download;
 use std::fs;
 
-fn client() -> reqwest::Client {
-    reqwest::Client::new()
+fn client() -> mydownloader::http::Client {
+    common::client()
 }
 
 #[tokio::test]
